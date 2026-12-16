@@ -33,9 +33,10 @@ final class StaticAuditor {
   final bool allowPrivateIps;
   final Duration timeout;
 
-  static const int _maxProbedFonts = 12;
-  static const int _largeWasmBrotliBytes = 1536 * 1024;
+  static const int _maxProbedFonts = 32;
+  static const int _largeEntrypointWireBytes = 1536 * 1024;
   static const int _largeFontTotalBytes = 512 * 1024;
+  static const int _minCompressedFontBytes = 1024;
   static const int _largeImportedStringsBytes = 256 * 1024;
   static const int _svgWarnBytes = 64 * 1024;
   static const int _svgInfoBytes = 16 * 1024;
@@ -86,6 +87,7 @@ final class StaticAuditor {
   static final RegExp _sourceMapBodyKeyPattern = RegExp(
     r'"(?:sources|mappings|sections)"\s*:',
   );
+  static final RegExp _contentRangeTotalPattern = RegExp(r'/(\d+)\s*$');
 
   void close() {
     _fetcher.close();
@@ -633,17 +635,23 @@ final class StaticAuditor {
       kind: 'js',
       fetched: jsResp,
     );
-    if (jsEntry != null) entries.add(jsEntry);
+    if (jsEntry != null) {
+      entries.add(jsEntry);
+      _recordJsSizeFindings(jsEntry, parsed.summary, findings);
+    }
 
     final localRuntimes = <PayloadSizeEntry>[];
+    final checkUncompressed = !parsed.summary.usesGstaticCanvasKitCdn;
     for (final runtime in const <String>[
       'canvaskit/skwasm.wasm',
       'canvaskit/canvaskit.wasm',
+      'canvaskit/chromium/canvaskit.wasm',
     ]) {
       final runtimeEntry = await _measureSelfHostedRuntime(
         baseUri,
         runtime,
-        findings,
+        checkUncompressed: checkUncompressed,
+        findings: findings,
       );
       if (runtimeEntry != null) {
         entries.add(runtimeEntry);
@@ -670,9 +678,14 @@ final class StaticAuditor {
     if (localRuntimes.isEmpty || !config.usesGstaticCanvasKitCdn) return;
     final paths = localRuntimes.map((PayloadSizeEntry e) => e.path).join(', ');
     var totalDecoded = 0;
+    var totalWire = 0;
     for (final entry in localRuntimes) {
       totalDecoded += entry.decodedBytes ?? 0;
+      totalWire += entry.brotliWireBytes ?? entry.gzipWireBytes ?? 0;
     }
+    final sizeSummary = totalDecoded > 0
+        ? '$totalDecoded bytes decoded on origin'
+        : '$totalWire wire bytes on origin';
     final isGzipOnlyHost =
         detectedPlatform == .githubPages ||
         localRuntimes.every((PayloadSizeEntry e) => e.brotliWireBytes == null);
@@ -684,7 +697,7 @@ final class StaticAuditor {
         title:
             'Unused local canvaskit/ artifacts deployed alongside CDN runtime',
         detail:
-            'Local $paths ($totalDecoded bytes decoded on origin) exist '
+            'Local $paths ($sizeSummary) exist '
             'unused because useLocalCanvasKit is not enabled and Flutter '
             'loads CanvasKit/Skwasm from gstatic.com.',
         remediation: isGzipOnlyHost
@@ -729,18 +742,30 @@ final class StaticAuditor {
 
   Future<PayloadSizeEntry?> _measureSelfHostedRuntime(
     Uri baseUri,
-    String relPath,
-    List<AuditFinding> findings,
-  ) async {
+    String relPath, {
+    required bool checkUncompressed,
+    required List<AuditFinding> findings,
+  }) async {
     final uri = baseUri.resolve(relPath);
     try {
       final headResp = await _fetcher.head(uri);
-      if (headResp.statusCode != 200 ||
-          _isHtmlContentType(headResp.contentType)) {
+      final headFallback = _isHeadUnsupported(headResp.statusCode);
+      if (!headFallback &&
+          !_isReachableNonHtml(headResp.statusCode, headResp.contentType)) {
         return null;
       }
       final wire = await _fetcher.measureWireBytes(uri);
-      return _buildRuntimeSizeEntry(relPath, headResp, wire, findings);
+      if (headFallback &&
+          !_isReachableNonHtml(wire.statusCode, wire.contentType)) {
+        return null;
+      }
+      return _buildRuntimeSizeEntry(
+        relPath,
+        headFallback ? null : headResp,
+        wire,
+        checkUncompressed: checkUncompressed,
+        findings: findings,
+      );
     } on Exception {
       return null;
     }
@@ -748,11 +773,13 @@ final class StaticAuditor {
 
   static PayloadSizeEntry _buildRuntimeSizeEntry(
     String relPath,
-    HeadResponse headResp,
-    WireSizeMeasurement wire,
-    List<AuditFinding> findings,
-  ) {
-    final headIsIdentity = !_hasCompressedEncoding(headResp.contentEncoding);
+    HeadResponse? headResp,
+    WireSizeMeasurement wire, {
+    required bool checkUncompressed,
+    required List<AuditFinding> findings,
+  }) {
+    final headIsIdentity =
+        headResp != null && !_hasCompressedEncoding(headResp.contentEncoding);
     final wireOk = wire.statusCode == 200;
     final encoding = _normalizeWireEncoding(wire.contentEncoding);
     final isCompressed = encoding != 'identity';
@@ -764,7 +791,7 @@ final class StaticAuditor {
       isCompressed: isCompressed,
     );
 
-    if (wireOk && !isCompressed && wire.wireBytes > 1024) {
+    if (checkUncompressed && wireOk && !isCompressed && wire.wireBytes > 1024) {
       findings.add(
         AuditFinding(
           id: .uncompressedSelfHostedEngine,
@@ -795,14 +822,14 @@ final class StaticAuditor {
   }
 
   static int? _resolveDecodedRuntimeBytes({
-    required HeadResponse headResp,
+    required HeadResponse? headResp,
     required bool headIsIdentity,
     required WireSizeMeasurement wire,
     required bool wireOk,
     required bool isCompressed,
   }) {
-    if (headIsIdentity && headResp.contentLengthHeader != null) {
-      return headResp.contentLengthHeader;
+    if (headIsIdentity && headResp?.contentLengthHeader != null) {
+      return headResp!.contentLengthHeader;
     }
     return wireOk && !isCompressed ? wire.wireBytes : null;
   }
@@ -823,7 +850,7 @@ final class StaticAuditor {
   ) {
     final wireBytes = wasmEntry.brotliWireBytes ?? wasmEntry.gzipWireBytes;
     final wireLabel = wasmEntry.brotliWireBytes != null ? 'Brotli' : 'Gzip';
-    if (wireBytes != null && wireBytes > _largeWasmBrotliBytes) {
+    if (wireBytes != null && wireBytes > _largeEntrypointWireBytes) {
       final mib = (wireBytes / (1024 * 1024)).toStringAsFixed(2);
       findings.add(
         AuditFinding(
@@ -839,6 +866,37 @@ final class StaticAuditor {
           remediation:
               'Profile with Dart DevTools App Size and split heavy routes or '
               'data tables via deferred imports.',
+          impactBytes: wireBytes,
+        ),
+      );
+    }
+  }
+
+  static void _recordJsSizeFindings(
+    PayloadSizeEntry jsEntry,
+    BuildConfigSummary config,
+    List<AuditFinding> findings,
+  ) {
+    final wireBytes = jsEntry.brotliWireBytes ?? jsEntry.gzipWireBytes;
+    final wireLabel = jsEntry.brotliWireBytes != null ? 'Brotli' : 'Gzip';
+    if (wireBytes != null && wireBytes > _largeEntrypointWireBytes) {
+      final mib = (wireBytes / (1024 * 1024)).toStringAsFixed(2);
+      final fallbackNote = config.hasDart2Wasm
+          ? ' (JS fallback alongside Wasm target)'
+          : '';
+      findings.add(
+        AuditFinding(
+          id: .largeMainJsPayload,
+          severity: .warn,
+          owner: .app,
+          title: 'Large main JS payload ($mib MiB $wireLabel)',
+          detail:
+              '${jsEntry.path} transfers $wireBytes bytes over $wireLabel '
+              '(${jsEntry.decodedBytes ?? 0} bytes decoded)$fallbackNote.',
+          remediation:
+              'Profile with Dart DevTools App Size, defer heavy routes or '
+              'dependencies via deferred imports, and exclude dev/test '
+              'packages from release builds.',
           impactBytes: wireBytes,
         ),
       );
@@ -1054,13 +1112,18 @@ final class StaticAuditor {
 
     var probed = 0;
     var totalWireBytes = 0;
+    var uncompressedBytes = 0;
     final encodings = <String>{};
+    final uncompressedAssets = <String>[];
     for (final asset in parsed.assets.take(_maxProbedFonts)) {
       final measured = await _measureFontAssetBytes(baseUri, asset);
-      if (measured != null) {
-        probed++;
-        totalWireBytes += measured.wireBytes;
-        encodings.add(measured.encoding);
+      if (measured == null) continue;
+      probed++;
+      totalWireBytes += measured.wireBytes;
+      encodings.add(measured.encoding);
+      if (_isUncompressedCompressibleFont(asset, measured.encoding)) {
+        uncompressedAssets.add(asset);
+        uncompressedBytes += measured.wireBytes;
       }
     }
     final wireEncoding = _summarizeFontEncodings(encodings);
@@ -1096,7 +1159,57 @@ final class StaticAuditor {
         ),
       );
     }
+    _recordUncompressedFontFinding(
+      uncompressedAssets: uncompressedAssets,
+      uncompressedBytes: uncompressedBytes,
+      probedFontCount: probed,
+      findings: findings,
+    );
     return summary;
+  }
+
+  static bool _isUncompressedCompressibleFont(
+    String assetPath,
+    String encoding,
+  ) {
+    if (encoding != 'identity') {
+      return false;
+    }
+    final normalizedPath = stripQueryAndFragment(assetPath).toLowerCase();
+    return !normalizedPath.endsWith('.woff2') &&
+        !normalizedPath.endsWith('.woff');
+  }
+
+  static void _recordUncompressedFontFinding({
+    required List<String> uncompressedAssets,
+    required int uncompressedBytes,
+    required int probedFontCount,
+    required List<AuditFinding> findings,
+  }) {
+    if (uncompressedAssets.isEmpty ||
+        uncompressedBytes <= _minCompressedFontBytes) {
+      return;
+    }
+    final samples = uncompressedAssets.take(4).join(', ');
+    final extra = uncompressedAssets.length > 4
+        ? ', and ${uncompressedAssets.length - 4} more'
+        : '';
+    findings.add(
+      AuditFinding(
+        id: .uncompressedFonts,
+        severity: .warn,
+        owner: .app,
+        title: 'Uncompressed font asset(s) served without compression',
+        detail:
+            '${uncompressedAssets.length} of $probedFontCount probed font '
+            'asset(s) ($uncompressedBytes bytes) served with identity '
+            'encoding: $samples$extra.',
+        remediation:
+            'Enable Brotli or Gzip compression for font/ttf and font/otf '
+            'responses on the CDN or origin, or convert fonts to WOFF2.',
+        impactBytes: uncompressedBytes,
+      ),
+    );
   }
 
   static String _summarizeFontEncodings(Set<String> encodings) =>
@@ -1193,22 +1306,17 @@ final class StaticAuditor {
 
     final probes = <SourceMapProbe>[];
     final seenResolved = <String>{};
-    for (final (:artifactPath, :rawUrl, :speculative) in candidates) {
-      if (rawUrl.startsWith('data:')) continue;
+    for (final candidate in candidates) {
+      if (candidate.rawUrl.startsWith('data:')) continue;
       final resolvedUri = _tryResolveSourceMapUri(
         baseUri,
-        artifactPath,
-        rawUrl,
+        candidate.artifactPath,
+        candidate.rawUrl,
       );
       if (resolvedUri == null || !seenResolved.add(resolvedUri.toString())) {
         continue;
       }
-      final probe = await _headSourceMap(
-        artifactPath,
-        rawUrl,
-        resolvedUri,
-        speculative: speculative,
-      );
+      final probe = await _headSourceMap(candidate, resolvedUri);
       if (probe != null) {
         probes.add(probe);
       }
@@ -1252,7 +1360,7 @@ final class StaticAuditor {
           owner: .app,
           title: 'Publicly reachable source map for ${probe.artifactPath}',
           detail:
-              'HEAD ${probe.resolvedUrl} returned HTTP '
+              '${probe.resolvedUrl} returned HTTP '
               '${probe.statusCode}$sizeNote.$leakNote',
           remediation:
               'Remove .map files from public hosting or restrict access to '
@@ -1269,7 +1377,7 @@ final class StaticAuditor {
         severity: .warn,
         owner: .app,
         title: 'Publicly reachable source maps (${reachable.length} files)',
-        detail: 'Public HTTP 200 source maps: $summary.',
+        detail: 'Publicly reachable source maps: $summary.',
         remediation:
             'Remove .map files from public hosting or restrict access to '
             'internal symbolication tooling.',
@@ -1333,18 +1441,28 @@ final class StaticAuditor {
   }
 
   Future<SourceMapProbe?> _headSourceMap(
-    String artifactPath,
-    String rawSourceMapUrl,
-    Uri resolvedUri, {
-    required bool speculative,
-  }) async {
+    _SourceMapCandidate candidate,
+    Uri resolvedUri,
+  ) async {
+    final (:artifactPath, :rawUrl, :speculative) = candidate;
     try {
       final headResp = await _fetcher.head(resolvedUri);
-      final headReachable =
-          headResp.statusCode == 200 &&
-          !_isHtmlContentType(headResp.contentType);
-      final prefixBody = headReachable
+      if (_isHeadUnsupported(headResp.statusCode)) {
+        return await _probeSourceMapViaPrefix(
+          candidate,
+          resolvedUri,
+          headStatusCode: headResp.statusCode,
+        );
+      }
+      final headReachable = _isReachableNonHtml(
+        headResp.statusCode,
+        headResp.contentType,
+      );
+      final prefix = headReachable
           ? await _fetchSourceMapPrefix(resolvedUri)
+          : null;
+      final prefixBody = prefix != null && _isPrefixSuccess(prefix.statusCode)
+          ? prefix.body
           : null;
       final reachable = speculative
           ? prefixBody != null && _looksLikeSourceMapPrefix(prefixBody)
@@ -1355,7 +1473,7 @@ final class StaticAuditor {
           : null;
       return SourceMapProbe(
         artifactPath: artifactPath,
-        sourceMappingUrl: rawSourceMapUrl,
+        sourceMappingUrl: rawUrl,
         resolvedUrl: resolvedUri.toString(),
         reachable: reachable,
         statusCode: headResp.statusCode,
@@ -1368,22 +1486,76 @@ final class StaticAuditor {
           ? null
           : SourceMapProbe(
               artifactPath: artifactPath,
-              sourceMappingUrl: rawSourceMapUrl,
+              sourceMappingUrl: rawUrl,
               resolvedUrl: resolvedUri.toString(),
               reachable: false,
             );
     }
   }
 
-  Future<String?> _fetchSourceMapPrefix(Uri resolvedUri) async {
+  Future<SourceMapProbe?> _probeSourceMapViaPrefix(
+    _SourceMapCandidate candidate,
+    Uri resolvedUri, {
+    required int headStatusCode,
+  }) async {
+    final (:artifactPath, :rawUrl, :speculative) = candidate;
+    final prefix = await _fetchSourceMapPrefix(resolvedUri);
+    if (prefix == null) {
+      return speculative
+          ? null
+          : SourceMapProbe(
+              artifactPath: artifactPath,
+              sourceMappingUrl: rawUrl,
+              resolvedUrl: resolvedUri.toString(),
+              reachable: false,
+              statusCode: headStatusCode,
+            );
+    }
+    final reachable =
+        _isPrefixSuccess(prefix.statusCode) &&
+        !_isHtmlContentType(prefix.headers['content-type']) &&
+        _looksLikeSourceMapPrefix(prefix.body);
+    if (speculative && !reachable) return null;
+    final leakedPrefix = reachable
+        ? _localPathLeakPattern.firstMatch(prefix.body)?.group(0)
+        : null;
+    return SourceMapProbe(
+      artifactPath: artifactPath,
+      sourceMappingUrl: rawUrl,
+      resolvedUrl: resolvedUri.toString(),
+      reachable: reachable,
+      statusCode: prefix.statusCode,
+      contentLengthBytes: _resolvePrefixContentLength(prefix),
+      leaksLocalPaths: leakedPrefix != null,
+      leakedPathPrefix: leakedPrefix,
+    );
+  }
+
+  Future<FetchedResponse?> _fetchSourceMapPrefix(Uri resolvedUri) async {
     try {
-      final prefix = await _fetcher.fetchPrefix(resolvedUri);
-      if (prefix.statusCode != 200 && prefix.statusCode != 206) return null;
-      return prefix.body;
+      return await _fetcher.fetchPrefix(resolvedUri);
     } on Exception {
       return null;
     }
   }
+
+  static int? _resolvePrefixContentLength(FetchedResponse prefix) {
+    if (prefix.statusCode == 200) return prefix.contentLengthHeader;
+    if (prefix.statusCode != 206) return null;
+    final range = prefix.headers['content-range'];
+    if (range == null) return null;
+    final match = _contentRangeTotalPattern.firstMatch(range);
+    return match == null ? null : int.tryParse(match.group(1)!);
+  }
+
+  static bool _isHeadUnsupported(int statusCode) =>
+      statusCode == 405 || statusCode == 501;
+
+  static bool _isPrefixSuccess(int statusCode) =>
+      statusCode == 200 || statusCode == 206;
+
+  static bool _isReachableNonHtml(int statusCode, String? contentType) =>
+      statusCode == 200 && !_isHtmlContentType(contentType);
 
   static bool _looksLikeSourceMapPrefix(String prefix) {
     final trimmed = prefix

@@ -403,6 +403,7 @@ _flutter.buildConfig = {
       const bootstrap = '''
 _flutter.buildConfig = {
   "engineRevision": "abc123",
+  "useLocalCanvasKit": true,
   "builds": [
     {
       "compileTarget": "dart2wasm",
@@ -1042,6 +1043,343 @@ _flutter.buildConfig = {
         );
       },
     );
+
+    test('falls back to GET on HEAD 405 for source maps and local canvaskit/ '
+        'without false-alarm SZ-02 on CDN builds', () async {
+      final getCounts = <String, int>{};
+      server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0)
+        ..listen((HttpRequest req) async {
+          final path = req.uri.path;
+          if (req.method == 'HEAD') {
+            req.response.statusCode = 405;
+            await req.response.close();
+            return;
+          }
+          getCounts[path] = (getCounts[path] ?? 0) + 1;
+          _writeHeadFallbackFixture(
+            req,
+            bootstrapJs: _dualBuildBootstrap,
+            wasmBytes: _buildSyntheticWasm(includeJsStringImport: true),
+            jsBody:
+                'console.log("ok");\n//# sourceMappingURL=main.dart.js.map\n',
+            mapResponses: const <String, _FallbackMapResponse>{
+              '/main.dart.js.map': (
+                statusCode: 200,
+                contentType: 'application/json',
+                contentRange: null,
+                body: '{"version":3,"sources":["/home/ci/app/lib/main.dart"]}',
+              ),
+              '/main.dart.wasm.map': (
+                statusCode: 206,
+                contentType: 'application/json',
+                contentRange: 'bytes 0-4095/98765',
+                body: '{"version":3,"mappings":"AAAA"}',
+              ),
+            },
+            serveAllCanvaskit: true,
+          );
+          await req.response.close();
+        });
+
+      final auditor = StaticAuditor(allowPrivateIps: true);
+      addTearDown(auditor.close);
+
+      final report = await auditor.audit('http://127.0.0.1:${server.port}/');
+      expect(
+        report.sourceMaps,
+        unorderedEquals(<Matcher>[
+          _isSourceMapProbe(
+            artifactPath: 'main.dart.js',
+            sourceMappingUrl: 'main.dart.js.map',
+            reachable: true,
+            statusCode: 200,
+            leaksLocalPaths: true,
+            leakedPathPrefix: '/home/',
+          ),
+          _isSourceMapProbe(
+            artifactPath: 'main.dart.wasm',
+            sourceMappingUrl: 'main.dart.wasm.map',
+            reachable: true,
+            statusCode: 206,
+            contentLengthBytes: 98765,
+            leaksLocalPaths: false,
+          ),
+        ]),
+      );
+      expect(
+        report.findings,
+        contains(
+          isAuditFinding(
+            id: .publicSourceMaps,
+            severity: .warn,
+            title: contains('2 files'),
+            detail: allOf(
+              contains('main.dart.js.map'),
+              contains('main.dart.wasm.map (98765 bytes)'),
+              contains('/home/'),
+            ),
+          ),
+        ),
+      );
+      expect(
+        report.payloadSizes.map((PayloadSizeEntry e) => e.path),
+        containsAll(const <String>[
+          'canvaskit/skwasm.wasm',
+          'canvaskit/canvaskit.wasm',
+          'canvaskit/chromium/canvaskit.wasm',
+        ]),
+      );
+      expect(
+        report.findings,
+        contains(
+          isAuditFinding(
+            id: .unusedLocalCanvasKit,
+            severity: .info,
+            detail: allOf(
+              contains('canvaskit/skwasm.wasm'),
+              contains('canvaskit/canvaskit.wasm'),
+              contains('canvaskit/chromium/canvaskit.wasm'),
+            ),
+          ),
+        ),
+      );
+      expect(
+        report.findings,
+        isNot(contains(isAuditFinding(id: .uncompressedSelfHostedEngine))),
+      );
+      expect(getCounts['/main.dart.js.map'], 1);
+      expect(getCounts['/main.dart.wasm.map'], 1);
+    });
+
+    test(
+      'falls back on HEAD 501 for self-hosted engine SZ-02 and rejects '
+      'non-sourcemap GET fallbacks without falling back on HEAD 404',
+      () async {
+        final getCounts = <String, int>{};
+        const localBootstrap = '''
+_flutter.buildConfig = {
+  "engineRevision": "abc123",
+  "useLocalCanvasKit": true,
+  "builds": [
+    {
+      "compileTarget": "dart2wasm",
+      "renderer": "skwasm",
+      "mainWasmPath": "main.dart.wasm",
+      "jsSupportRuntimePath": "main.dart.mjs"
+    },
+    {
+      "compileTarget": "dart2js",
+      "renderer": "canvaskit",
+      "mainJsPath": "main.dart.js"
+    }
+  ]
+};
+''';
+        server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0)
+          ..listen((HttpRequest req) async {
+            final path = req.uri.path;
+            if (req.method == 'HEAD') {
+              req.response.statusCode = path == '/main.dart.wasm.map'
+                  ? 404
+                  : 501;
+              await req.response.close();
+              return;
+            }
+            getCounts[path] = (getCounts[path] ?? 0) + 1;
+            _writeHeadFallbackFixture(
+              req,
+              bootstrapJs: localBootstrap,
+              wasmBytes: _buildSyntheticWasm(includeJsStringImport: true),
+              jsBody:
+                  'console.log("ok");\n//# sourceMappingURL=main.dart.js.map\n',
+              mapResponses: const <String, _FallbackMapResponse>{
+                '/main.dart.js.map': (
+                  statusCode: 200,
+                  contentType: 'text/html; charset=utf-8',
+                  contentRange: null,
+                  body: '<html>SPA fallback</html>',
+                ),
+              },
+              serveChromiumOnly: true,
+            );
+            await req.response.close();
+          });
+
+        final auditor = StaticAuditor(allowPrivateIps: true);
+        addTearDown(auditor.close);
+
+        final report = await auditor.audit('http://127.0.0.1:${server.port}/');
+        expect(
+          report.findings,
+          contains(
+            isAuditFinding(
+              id: .uncompressedSelfHostedEngine,
+              severity: .warn,
+              detail: contains('canvaskit/chromium/canvaskit.wasm'),
+              impactBytes: 4096,
+            ),
+          ),
+        );
+        expect(
+          report.findings,
+          isNot(contains(isAuditFinding(id: .unusedLocalCanvasKit))),
+        );
+        expect(
+          report.findings,
+          isNot(contains(isAuditFinding(id: .publicSourceMaps))),
+        );
+        expect(getCounts.containsKey('/main.dart.wasm.map'), isFalse);
+        expect(
+          report.sourceMaps,
+          contains(
+            _isSourceMapProbe(
+              artifactPath: 'main.dart.js',
+              sourceMappingUrl: 'main.dart.js.map',
+              reachable: false,
+              statusCode: 200,
+            ),
+          ),
+        );
+      },
+    );
+
+    test('probes > 12 fonts and flags FN-02 only for uncompressed non-WOFF2 '
+        'fonts exceeding 1 KiB', () async {
+      final fontAssets = <String>[
+        for (var i = 0; i < 13; i++) 'fonts/uncompressed_$i.otf',
+        'fonts/precompressed.woff2',
+        'fonts/compressed.ttf',
+      ];
+      server = await _startFontCompressionServer(
+        fontAssets: fontAssets,
+        rawFontSize: 2048,
+        compressedPaths: const <String>{'/assets/fonts/compressed.ttf'},
+      );
+
+      final auditor = StaticAuditor(allowPrivateIps: true, requireWasm: false);
+      addTearDown(auditor.close);
+
+      final report = await auditor.audit('http://127.0.0.1:${server.port}/');
+      expect(report.fontAudit?.fontAssetCount, 15);
+      expect(report.fontAudit?.probedFontCount, 15);
+      expect(
+        report.findings,
+        contains(
+          isAuditFinding(
+            id: .uncompressedFonts,
+            severity: .warn,
+            owner: .app,
+            category: .fonts,
+            detail: allOf(
+              contains('13 of 15 probed font asset(s)'),
+              contains('26624 bytes'),
+              contains('and 9 more'),
+            ),
+            impactBytes: 13 * 2048,
+          ),
+        ),
+      );
+    });
+
+    test('does not emit FN-02 for WOFF/WOFF2, compressed fonts, or tiny '
+        'uncompressed fonts <= 1 KiB', () async {
+      server = await _startFontCompressionServer(
+        fontAssets: const <String>[
+          'fonts/precompressed.woff2',
+          'fonts/precompressed.woff',
+          'fonts/compressed.ttf',
+          'fonts/tiny.ttf',
+        ],
+        rawFontSize: 8192,
+        tinyPaths: const <String>{'/assets/fonts/tiny.ttf'},
+        compressedPaths: const <String>{'/assets/fonts/compressed.ttf'},
+      );
+
+      final auditor = StaticAuditor(allowPrivateIps: true, requireWasm: false);
+      addTearDown(auditor.close);
+
+      final report = await auditor.audit('http://127.0.0.1:${server.port}/');
+      expect(report.fontAudit?.probedFontCount, 4);
+      expect(
+        report.findings,
+        isNot(contains(isAuditFinding(id: .uncompressedFonts))),
+      );
+    });
+
+    test('emits SZ-04 for main.dart.js > 1.5 MiB compressed without firing '
+        'SZ-01, and stays silent at the 1.5 MiB boundary', () async {
+      const threshold = 1536 * 1024;
+      server = await _startLargeJsServer(
+        bootstrapJs: _jsOnlyBootstrap,
+        brotliWireBytes: threshold + 1,
+      );
+
+      final auditor = StaticAuditor(allowPrivateIps: true, requireWasm: false);
+      addTearDown(auditor.close);
+
+      final overReport = await auditor.audit(
+        'http://127.0.0.1:${server.port}/',
+      );
+      expect(
+        overReport.findings,
+        contains(
+          isAuditFinding(
+            id: .largeMainJsPayload,
+            severity: .warn,
+            owner: .app,
+            category: .size,
+            title: contains('1.50 MiB Brotli'),
+            detail: allOf(
+              contains('main.dart.js'),
+              isNot(contains('JS fallback')),
+            ),
+            impactBytes: threshold + 1,
+          ),
+        ),
+      );
+      expect(
+        overReport.findings,
+        isNot(contains(isAuditFinding(id: .largeMainWasmPayload))),
+      );
+
+      await server.close(force: true);
+      server = await _startLargeJsServer(
+        bootstrapJs: _jsOnlyBootstrap,
+        brotliWireBytes: threshold,
+      );
+      final boundaryReport = await auditor.audit(
+        'http://127.0.0.1:${server.port}/',
+      );
+      expect(
+        boundaryReport.findings,
+        isNot(contains(isAuditFinding(id: .largeMainJsPayload))),
+      );
+
+      await server.close(force: true);
+      server = await _startLargeJsServer(
+        bootstrapJs: _dualBuildBootstrap,
+        wasmBytes: _buildSyntheticWasm(includeJsStringImport: true),
+        brotliWireBytes: threshold + 1024,
+      );
+      final dualReport = await auditor.audit(
+        'http://127.0.0.1:${server.port}/',
+      );
+      expect(
+        dualReport.findings,
+        contains(
+          isAuditFinding(
+            id: .largeMainJsPayload,
+            severity: .warn,
+            detail: contains('JS fallback alongside Wasm target'),
+            impactBytes: threshold + 1024,
+          ),
+        ),
+      );
+      expect(
+        dualReport.findings,
+        isNot(contains(isAuditFinding(id: .largeMainWasmPayload))),
+      );
+    });
   });
 }
 
@@ -1064,6 +1402,196 @@ _flutter.buildConfig = {
 };
 ''';
 
+const String _jsOnlyBootstrap = '''
+_flutter.buildConfig = {
+  "engineRevision": "abc123",
+  "builds": [
+    {
+      "compileTarget": "dart2js",
+      "renderer": "canvaskit",
+      "mainJsPath": "main.dart.js"
+    }
+  ]
+};
+''';
+
+typedef _FallbackMapResponse = ({
+  int statusCode,
+  String contentType,
+  String? contentRange,
+  String body,
+});
+
+void _writeHeadFallbackFixture(
+  HttpRequest req, {
+  required String bootstrapJs,
+  required Uint8List wasmBytes,
+  required String jsBody,
+  required Map<String, _FallbackMapResponse> mapResponses,
+  bool serveAllCanvaskit = false,
+  bool serveChromiumOnly = false,
+}) {
+  final path = req.uri.path;
+  if (path == '/' || path == '/index.html') {
+    _writeFixtureIndex(req, coopCoep: true);
+  } else if (path == '/flutter_bootstrap.js') {
+    req.response.headers
+      ..set('content-type', 'text/javascript')
+      ..set('cache-control', 'no-cache');
+    req.response.write(bootstrapJs);
+  } else if (path == '/main.dart.wasm') {
+    _writeCompressed(req, wasmBytes, 'application/wasm', 'no-cache');
+  } else if (path == '/main.dart.mjs') {
+    _writeCompressed(
+      req,
+      utf8.encode('export const ok = 1; // ${'x' * 2048}'),
+      'text/javascript',
+      'no-cache',
+    );
+  } else if (path == '/main.dart.js') {
+    _writeCompressed(
+      req,
+      utf8.encode('$jsBody// ${'x' * 2048}'),
+      'text/javascript',
+      'no-cache',
+    );
+  } else if (mapResponses.containsKey(path)) {
+    final entry = mapResponses[path]!;
+    req.response.statusCode = entry.statusCode;
+    req.response.headers.set('content-type', entry.contentType);
+    if (entry.contentRange != null) {
+      req.response.headers.set('content-range', entry.contentRange!);
+    }
+    req.response.add(utf8.encode(entry.body));
+  } else if (serveAllCanvaskit &&
+      (path == '/canvaskit/skwasm.wasm' ||
+          path == '/canvaskit/canvaskit.wasm' ||
+          path == '/canvaskit/chromium/canvaskit.wasm')) {
+    req.response.headers.set('content-type', 'application/wasm');
+    req.response.add(Uint8List(4096));
+  } else if (serveChromiumOnly &&
+      path == '/canvaskit/chromium/canvaskit.wasm') {
+    req.response.headers.set('content-type', 'application/wasm');
+    req.response.add(Uint8List(4096));
+  } else {
+    req.response
+      ..statusCode = 404
+      ..headers.set('cache-control', 'no-cache');
+  }
+}
+
+Future<HttpServer> _startFontCompressionServer({
+  required List<String> fontAssets,
+  required int rawFontSize,
+  Set<String> compressedPaths = const <String>{},
+  Set<String> tinyPaths = const <String>{},
+}) async {
+  final fontManifest = jsonEncode(<Map<String, Object>>[
+    <String, Object>{
+      'family': 'Custom',
+      'fonts': <Map<String, String>>[
+        for (final asset in fontAssets) <String, String>{'asset': asset},
+      ],
+    },
+  ]);
+  final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+  server.listen((HttpRequest req) async {
+    final path = req.uri.path;
+    if (path == '/' || path == '/index.html') {
+      _writeFixtureIndex(req, coopCoep: true);
+    } else if (path == '/flutter_bootstrap.js') {
+      req.response.headers
+        ..set('content-type', 'text/javascript')
+        ..set('cache-control', 'no-cache');
+      req.response.write(_jsOnlyBootstrap);
+    } else if (path == '/main.dart.js') {
+      _writeCompressed(
+        req,
+        utf8.encode('console.log("ok"); // ${'x' * 2048}'),
+        'text/javascript',
+        'no-cache',
+      );
+    } else if (path == '/assets/FontManifest.json') {
+      req.response.headers
+        ..set('content-type', 'application/json')
+        ..set('cache-control', 'no-cache');
+      req.response.write(fontManifest);
+    } else if (path.startsWith('/assets/fonts/')) {
+      final size = tinyPaths.contains(path) ? 512 : rawFontSize;
+      final contentType = path.endsWith('.woff2')
+          ? 'font/woff2'
+          : path.endsWith('.woff')
+          ? 'font/woff'
+          : 'font/ttf';
+      if (compressedPaths.contains(path)) {
+        _writeCompressed(req, Uint8List(size), contentType, 'no-cache');
+      } else {
+        req.response.headers
+          ..set('content-type', contentType)
+          ..set('cache-control', 'no-cache');
+        req.response.add(Uint8List(size));
+      }
+    } else {
+      req.response
+        ..statusCode = 404
+        ..headers.set('cache-control', 'no-cache');
+    }
+    await req.response.close();
+  });
+  return server;
+}
+
+Future<HttpServer> _startLargeJsServer({
+  required String bootstrapJs,
+  required int brotliWireBytes,
+  Uint8List? wasmBytes,
+}) async {
+  final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+  final jsDecoded = utf8.encode('console.log("large"); // ${'x' * 2048}');
+  final fakeBrPayload = Uint8List(brotliWireBytes);
+  server.listen((HttpRequest req) async {
+    final path = req.uri.path;
+    final accept = (req.headers.value('accept-encoding') ?? '').toLowerCase();
+    if (path == '/' || path == '/index.html') {
+      _writeFixtureIndex(req, coopCoep: true);
+    } else if (path == '/flutter_bootstrap.js') {
+      req.response.headers
+        ..set('content-type', 'text/javascript')
+        ..set('cache-control', 'no-cache');
+      req.response.write(bootstrapJs);
+    } else if (path == '/main.dart.js') {
+      req.response.headers
+        ..set('content-type', 'text/javascript')
+        ..set('cache-control', 'no-cache')
+        ..set('vary', 'Accept-Encoding');
+      if (accept.contains('br')) {
+        req.response.headers.set('content-encoding', 'br');
+        req.response.add(fakeBrPayload);
+      } else if (accept.contains('gzip')) {
+        req.response.headers.set('content-encoding', 'gzip');
+        req.response.add(gzip.encode(jsDecoded));
+      } else {
+        req.response.add(jsDecoded);
+      }
+    } else if (wasmBytes != null && path == '/main.dart.wasm') {
+      _writeCompressed(req, wasmBytes, 'application/wasm', 'no-cache');
+    } else if (wasmBytes != null && path == '/main.dart.mjs') {
+      _writeCompressed(
+        req,
+        utf8.encode('export const ok = 1; // ${'x' * 2048}'),
+        'text/javascript',
+        'no-cache',
+      );
+    } else {
+      req.response
+        ..statusCode = 404
+        ..headers.set('cache-control', 'no-cache');
+    }
+    await req.response.close();
+  });
+  return server;
+}
+
 typedef _MapResponse = ({String contentType, String body});
 
 TypeMatcher<SourceMapProbe> _isSourceMapProbe({
@@ -1071,6 +1599,8 @@ TypeMatcher<SourceMapProbe> _isSourceMapProbe({
   String? sourceMappingUrl,
   Object? resolvedUrl,
   bool? reachable,
+  int? statusCode,
+  int? contentLengthBytes,
   bool? leaksLocalPaths,
   Object? leakedPathPrefix,
 }) {
@@ -1101,6 +1631,20 @@ TypeMatcher<SourceMapProbe> _isSourceMapProbe({
       (SourceMapProbe s) => s.reachable,
       'reachable',
       reachable,
+    );
+  }
+  if (statusCode != null) {
+    matcher = matcher.having(
+      (SourceMapProbe s) => s.statusCode,
+      'statusCode',
+      statusCode,
+    );
+  }
+  if (contentLengthBytes != null) {
+    matcher = matcher.having(
+      (SourceMapProbe s) => s.contentLengthBytes,
+      'contentLengthBytes',
+      contentLengthBytes,
     );
   }
   if (leaksLocalPaths != null) {
@@ -1391,10 +1935,13 @@ bool _tryWriteFixtureSecondary(
       req.response.headers.set('content-type', 'text/html; charset=utf-8');
       req.response.write('<html>SPA fallback</html>');
     } else {
-      req.response.headers
-        ..set('content-type', 'font/ttf')
-        ..set('cache-control', config.cacheHeader);
-      req.response.add(Uint8List(2048));
+      _writeCompressed(
+        req,
+        Uint8List(2048),
+        'font/ttf',
+        config.cacheHeader,
+        brotliOnly: config.brotliOnly,
+      );
     }
     return true;
   }

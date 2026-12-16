@@ -1,5 +1,11 @@
 ## 0.0.2-wip
 
+- Fall back to `GET` probes when `HEAD` returns `405`/`501` in Tier 0 `static`
+  audits for source maps (`SM-01`) and local `canvaskit/` binaries (including
+  `canvaskit/chromium/canvaskit.wasm`), gate `SZ-02` on self-hosted runtimes,
+  flag uncompressed non-WOFF/WOFF2 fonts (`FN-02`) while raising the font probe
+  limit to 32, and add `SZ-04` (`largeMainJsPayload`) for large `main.dart.js`
+  bundles.
 - Add a four-level HTTP caching header posture (`CachingPosture`: `optimal`,
   `optimizable`, `suboptimal`, `broken`) and `CachingHeaderGrader` to Tier 0
   `static` and `audit` reports, collapsing host-locked GitHub Pages
