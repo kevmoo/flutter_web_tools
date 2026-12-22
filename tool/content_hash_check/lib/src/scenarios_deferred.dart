@@ -92,43 +92,48 @@ Map<String, Object?>? _parseBuildConfig(String bootstrapBody) {
   final match = RegExp(r'_flutter\.buildConfig\s*=\s*\{')
       .firstMatch(bootstrapBody);
   if (match == null) return null;
-  final start = match.end - 1;
+  final raw = _sliceBalancedObject(bootstrapBody, match.end - 1);
+  if (raw == null) return null;
+  try {
+    final decoded = json.decode(raw);
+    return decoded is Map<String, Object?> ? decoded : null;
+  } on FormatException {
+    return null;
+  }
+}
+
+String? _sliceBalancedObject(String input, int start) {
   var depth = 0;
   var i = start;
-  while (i < bootstrapBody.length) {
-    final code = bootstrapBody.codeUnitAt(i);
+  while (i < input.length) {
+    final code = input.codeUnitAt(i);
     if (code == 0x22) {
-      i++;
-      while (i < bootstrapBody.length) {
-        final c = bootstrapBody.codeUnitAt(i);
-        if (c == 0x5c) {
-          i += 2;
-          continue;
-        }
-        if (c == 0x22) {
-          i++;
-          break;
-        }
-        i++;
-      }
+      i = _skipJsonString(input, i + 1);
       continue;
     }
     if (code == 0x7b) {
       depth++;
     } else if (code == 0x7d) {
       depth--;
-      if (depth == 0) {
-        try {
-          final decoded = json.decode(bootstrapBody.substring(start, i + 1));
-          return decoded is Map<String, Object?> ? decoded : null;
-        } on FormatException {
-          return null;
-        }
-      }
+      if (depth == 0) return input.substring(start, i + 1);
     }
     i++;
   }
   return null;
+}
+
+int _skipJsonString(String input, int start) {
+  var i = start;
+  while (i < input.length) {
+    final code = input.codeUnitAt(i);
+    if (code == 0x5c) {
+      i += 2;
+      continue;
+    }
+    if (code == 0x22) return i + 1;
+    i++;
+  }
+  return input.length;
 }
 
 ({String? jsPath, String? wasmPath, String? mjsPath}) _extractBuildPaths(
@@ -888,112 +893,144 @@ class DeferredAtomicSpaScenario extends Scenario {
   @override
   Future<void> run(ScenarioContext ctx, ScenarioResult result) async {
     for (final wasm in const <bool>[false, true]) {
-      final mode = wasm ? 'Wasm' : 'JS';
-      final v1 = await ctx.build(_deferredBuildOptions('v1', wasm: wasm));
-      final v2 = await ctx.build(_deferredBuildOptions('v2', wasm: wasm));
-      result.builds.addAll([v1.toJson(), v2.toJson()]);
-      if (!v1.succeeded || !v2.succeeded) {
-        result
-            .step('$mode atomic SPA builds')
-            .check(
-              'v1 and v2 builds succeeded',
-              false,
-              '${v1.stderr}\n${v2.stderr}',
-            );
-        continue;
-      }
-
-      final v1Hash = _targetBuildHash(v1, wasm: wasm);
-      final host = await ctx.host(
-        HeaderPolicy.firebaseRules,
-        spaRewrite: true,
-        useFirebaseEmulator: ctx.useFirebaseEmulator,
-      );
-      final profile = ctx.freshProfile('${id}_$mode');
-      try {
-        await host.deployAtomic(v1.outDir);
-        if (wasm) {
-          final spaStep = result.step(
-            'guarded SPA rewrite allows client routes & returns 404 for flutter_build/',
-          );
-          final clientRouteResp = await http.get(
-            host.baseUri.resolve('some/client/route'),
-          );
-          spaStep.check(
-            '/some/client/route rewrites to 200 text/html',
-            clientRouteResp.statusCode == 200 &&
-                (clientRouteResp.headers['content-type'] ?? '')
-                    .toLowerCase()
-                    .contains('text/html'),
-            'status=${clientRouteResp.statusCode} '
-                'ct=${clientRouteResp.headers['content-type']}',
-          );
-          for (final missingPath in const <String>[
-            'flutter_build/00000000/main.dart.wasm',
-            'flutter_build/00000000/main.dart_module1.wasm',
-            'flutter_build/00000000/main.dart.js_1.part.js',
-          ]) {
-            final resp = await http.get(host.baseUri.resolve(missingPath));
-            spaStep.check(
-              'missing $missingPath returns real 404 (not 200 text/html)',
-              resp.statusCode == 404,
-              'status=${resp.statusCode} ct=${resp.headers['content-type']}',
-            );
-          }
-        }
-
-        final chrome = await ctx.chrome(profile);
-        try {
-          final openStep = result.step(
-            '$mode v1 tab open -> atomic v2 purge -> lib2 fails cleanly with 404',
-          );
-          final report = await loadAndCapture(
-            openStep,
-            chrome,
-            host,
-            host.baseUri,
-          );
-          checkHealthyLoad(openStep, chrome, report, expectedVersion: 'v1');
-          _checkActiveRuntimeBoot(openStep, chrome, wasm: wasm);
-
-          await host.deployAtomic(v2.outDir);
-          chrome.resetObservations();
-          host.log.clear();
-          final lib2 = await chrome.triggerDeferredLoad('lib2');
-          openStep.capture(chrome, host, lib2);
-          openStep.check(
-            'loadLibrary() failed cleanly without hanging (ok == false)',
-            lib2 != null && lib2['ok'] == false,
-            'result=$lib2',
-          );
-          final deferred404s = chrome.requests
-              .where(
-                (r) =>
-                    r.path.contains('/flutter_build/$v1Hash/') &&
-                    r.status == 404,
-              )
-              .toList();
-          final deferred200Html = chrome.requests
-              .where(
-                (r) =>
-                    r.path.contains('/flutter_build/$v1Hash/') &&
-                    r.status == 200 &&
-                    (r.mimeType ?? '').toLowerCase().contains('text/html'),
-              )
-              .toList();
-          openStep.check(
-            'missing v1 deferred chunk returned real 404 (never 200 text/html)',
-            deferred404s.isNotEmpty && deferred200Html.isEmpty,
-            '404s=${deferred404s.map((r) => r.path).toList()} '
-                '200html=${deferred200Html.map((r) => r.path).toList()}',
-          );
-        } finally {
-          await chrome.close();
-        }
-      } finally {
-        await host.stop();
-      }
+      await _runMode(ctx, result, wasm: wasm);
     }
+  }
+
+  Future<void> _runMode(
+    ScenarioContext ctx,
+    ScenarioResult result, {
+    required bool wasm,
+  }) async {
+    final mode = wasm ? 'Wasm' : 'JS';
+    final v1 = await ctx.build(_deferredBuildOptions('v1', wasm: wasm));
+    final v2 = await ctx.build(_deferredBuildOptions('v2', wasm: wasm));
+    result.builds.addAll([v1.toJson(), v2.toJson()]);
+    if (!v1.succeeded || !v2.succeeded) {
+      result
+          .step('$mode atomic SPA builds')
+          .check(
+            'v1 and v2 builds succeeded',
+            false,
+            '${v1.stderr}\n${v2.stderr}',
+          );
+      return;
+    }
+
+    final v1Hash = _targetBuildHash(v1, wasm: wasm);
+    final host = await ctx.host(
+      HeaderPolicy.firebaseRules,
+      spaRewrite: true,
+      useFirebaseEmulator: ctx.useFirebaseEmulator,
+    );
+    try {
+      await host.deployAtomic(v1.outDir);
+      if (wasm) {
+        await _verifyGuardedSpaRoutes(host, result);
+      }
+      await _verifyAtomicPurgeInChrome(
+        ctx,
+        result,
+        host,
+        v2,
+        wasm: wasm,
+        mode: mode,
+        v1Hash: v1Hash,
+      );
+    } finally {
+      await host.stop();
+    }
+  }
+
+  static Future<void> _verifyGuardedSpaRoutes(
+    HostingServer host,
+    ScenarioResult result,
+  ) async {
+    final spaStep = result.step(
+      'guarded SPA rewrite allows client routes & returns 404 for flutter_build/',
+    );
+    final clientRouteResp = await http.get(
+      host.baseUri.resolve('some/client/route'),
+    );
+    final contentType = (clientRouteResp.headers['content-type'] ?? '')
+        .toLowerCase();
+    spaStep.check(
+      '/some/client/route rewrites to 200 text/html',
+      clientRouteResp.statusCode == 200 && contentType.contains('text/html'),
+      'status=${clientRouteResp.statusCode} '
+          'ct=${clientRouteResp.headers['content-type']}',
+    );
+    for (final missingPath in const <String>[
+      'flutter_build/00000000/main.dart.wasm',
+      'flutter_build/00000000/main.dart_module1.wasm',
+      'flutter_build/00000000/main.dart.js_1.part.js',
+    ]) {
+      final resp = await http.get(host.baseUri.resolve(missingPath));
+      spaStep.check(
+        'missing $missingPath returns real 404 (not 200 text/html)',
+        resp.statusCode == 404,
+        'status=${resp.statusCode} ct=${resp.headers['content-type']}',
+      );
+    }
+  }
+
+  Future<void> _verifyAtomicPurgeInChrome(
+    ScenarioContext ctx,
+    ScenarioResult result,
+    HostingServer host,
+    BuildResult v2, {
+    required bool wasm,
+    required String mode,
+    required String? v1Hash,
+  }) async {
+    final chrome = await ctx.chrome(ctx.freshProfile('${id}_$mode'));
+    try {
+      final openStep = result.step(
+        '$mode v1 tab open -> atomic v2 purge -> lib2 fails cleanly with 404',
+      );
+      final report = await loadAndCapture(openStep, chrome, host, host.baseUri);
+      checkHealthyLoad(openStep, chrome, report, expectedVersion: 'v1');
+      _checkActiveRuntimeBoot(openStep, chrome, wasm: wasm);
+
+      await host.deployAtomic(v2.outDir);
+      chrome.resetObservations();
+      host.log.clear();
+      final lib2 = await chrome.triggerDeferredLoad('lib2');
+      openStep.capture(chrome, host, lib2);
+      openStep.check(
+        'loadLibrary() failed cleanly without hanging (ok == false)',
+        lib2 != null && lib2['ok'] == false,
+        'result=$lib2',
+      );
+      _checkMissingV1Chunk404(openStep, chrome, v1Hash);
+    } finally {
+      await chrome.close();
+    }
+  }
+
+  static void _checkMissingV1Chunk404(
+    Step step,
+    ChromeSession chrome,
+    String? v1Hash,
+  ) {
+    final prefix = '/flutter_build/$v1Hash/';
+    final deferred404s = chrome.requests
+        .where((r) => r.path.contains(prefix) && r.status == 404)
+        .toList();
+    final deferred200Html = chrome.requests
+        .where(
+          (r) =>
+              r.path.contains(prefix) &&
+              r.status == 200 &&
+              (r.mimeType ?? '').toLowerCase().contains('text/html'),
+        )
+        .toList();
+    step.check(
+      'missing v1 deferred chunk returned real 404 (never 200 text/html)',
+      deferred404s.isNotEmpty && deferred200Html.isEmpty,
+      '404s=${deferred404s.map((r) => r.path).toList()} '
+          '200html=${deferred200Html.map((r) => r.path).toList()}',
+    );
   }
 }
 
@@ -1019,6 +1056,10 @@ class DeferredIncrementalRebuildScenario extends Scenario {
     'flutter_bootstrap.js',
     'flutter_service_worker.js',
   };
+
+  static final RegExp _flutterBuildDirSegment = RegExp(
+    r'^flutter_build/[0-9a-f]{8}/',
+  );
 
   @override
   Future<void> run(ScenarioContext ctx, ScenarioResult result) async {
@@ -1050,24 +1091,16 @@ class DeferredIncrementalRebuildScenario extends Scenario {
       incrementalFrom: b1,
     );
     result.builds.add(b2NoOp.toJson());
-    final noOpLogs = '${b2NoOp.stdout}\n${b2NoOp.stderr}';
-    step1.check(
-      'identical rebuild skipped dart2js, dart2wasm & web_release_bundle',
-      b2NoOp.succeeded &&
-          noOpLogs.contains('Skipping target: dart2js') &&
-          noOpLogs.contains('Skipping target: dart2wasm') &&
-          noOpLogs.contains('Skipping target: web_release_bundle'),
-    );
+    _verifyNoOpRebuild(step1, b2NoOp);
 
-    final v2Opts = _deferredBuildOptions(
-      'v2',
-      wasm: true,
-      expandWildcardAssets: true,
-      extraArgs: const <String>['-v'],
-    );
     final b3IncrV2 = await ctx.builder.build(
       ctx.sdk,
-      v2Opts,
+      _deferredBuildOptions(
+        'v2',
+        wasm: true,
+        expandWildcardAssets: true,
+        extraArgs: const <String>['-v'],
+      ),
       incrementalFrom: b2NoOp,
     );
     final freshV2 = await ctx.build(
@@ -1077,65 +1110,7 @@ class DeferredIncrementalRebuildScenario extends Scenario {
     final step2 = result.step(
       'v1 -> v2 incremental rebuild wipes stale hashes',
     );
-    step2.check(
-      'incremental v2 build succeeded',
-      b3IncrV2.succeeded,
-      b3IncrV2.stderr.trim(),
-    );
-    if (b3IncrV2.succeeded && freshV2.succeeded) {
-      final v2Dirs = _listFlutterBuildSubdirs(b3IncrV2.outDir);
-      final staleDirs = v1Dirs.where(v2Dirs.contains).toList();
-      step2.check(
-        'stale flutter_build/<v1-hash>/ directories completely removed (no empty dirs)',
-        v2Dirs.length == 2 && staleDirs.isEmpty,
-        'v1=$v1Dirs v2=$v2Dirs',
-      );
-      final incrHashes = b3IncrV2.fileHashes();
-      final cleanHashes = freshV2.fileHashes();
-      // dart2wasm embeds absolute file:///<srcDir>/... URIs in .wasm.map, so
-      // two builds in different srcDirs legitimately produce different
-      // <wasm-hash> directory names even when all runtime code bytes match.
-      String normalizeBuildDir(String rel) => rel.replaceFirst(
-        RegExp(r'^flutter_build/[0-9a-f]{8}/'),
-        'flutter_build/<hash>/',
-      );
-      final incrFiles = incrHashes.keys
-          .where((f) => !_volatileFiles.contains(f))
-          .map(normalizeBuildDir)
-          .toSet();
-      final cleanFiles = cleanHashes.keys
-          .where((f) => !_volatileFiles.contains(f))
-          .map(normalizeBuildDir)
-          .toSet();
-      final extra = incrFiles.difference(cleanFiles).toList()..sort();
-      final missing = cleanFiles.difference(incrFiles).toList()..sort();
-      step2.check(
-        'incremental v2 output matches clean v2 file set (no extra or missing files)',
-        extra.isEmpty && missing.isEmpty,
-        'extra=${extra.take(5).join(', ')} missing=${missing.take(5).join(', ')}',
-      );
-      final incrRuntime = <String, String>{
-        for (final entry in incrHashes.entries)
-          if (entry.key.startsWith('flutter_build/') &&
-              !entry.key.endsWith('.map'))
-            normalizeBuildDir(entry.key): entry.value,
-      };
-      final cleanRuntime = <String, String>{
-        for (final entry in cleanHashes.entries)
-          if (entry.key.startsWith('flutter_build/') &&
-              !entry.key.endsWith('.map'))
-            normalizeBuildDir(entry.key): entry.value,
-      };
-      final runtimeDiffs = <String>[
-        for (final key in {...incrRuntime.keys, ...cleanRuntime.keys})
-          if (incrRuntime[key] != cleanRuntime[key]) key,
-      ]..sort();
-      step2.check(
-        'incremental v2 compiled JS/Wasm runtime bytes match clean v2 build',
-        incrRuntime.isNotEmpty && runtimeDiffs.isEmpty,
-        runtimeDiffs.join(', '),
-      );
-    }
+    _verifyIncrementalV2(step2, v1Dirs, b3IncrV2, freshV2);
 
     final b4Plain = await ctx.builder.build(
       ctx.sdk,
@@ -1152,32 +1127,117 @@ class DeferredIncrementalRebuildScenario extends Scenario {
     final step3 = result.step(
       '--no-web-content-hash removes flutter_build/ completely',
     );
-    step3.check(
-      'plain build succeeded',
-      b4Plain.succeeded,
-      b4Plain.stderr.trim(),
+    _verifyPlainToggle(step3, b4Plain);
+  }
+
+  static void _verifyNoOpRebuild(Step step, BuildResult build) {
+    final logs = '${build.stdout}\n${build.stderr}';
+    step.check(
+      'identical rebuild skipped dart2js, dart2wasm & web_release_bundle',
+      build.succeeded &&
+          logs.contains('Skipping target: dart2js') &&
+          logs.contains('Skipping target: dart2wasm') &&
+          logs.contains('Skipping target: web_release_bundle'),
     );
-    if (!b4Plain.succeeded) return;
-    final fbDir = Directory(p.join(b4Plain.outDir.path, 'flutter_build'));
-    step3.check(
+  }
+
+  static String _normalizeBuildDir(String rel) =>
+      rel.replaceFirst(_flutterBuildDirSegment, 'flutter_build/<hash>/');
+
+  static void _verifyIncrementalV2(
+    Step step,
+    List<String> v1Dirs,
+    BuildResult incremental,
+    BuildResult fresh,
+  ) {
+    step.check(
+      'incremental v2 build succeeded',
+      incremental.succeeded,
+      incremental.stderr.trim(),
+    );
+    if (!incremental.succeeded || !fresh.succeeded) return;
+
+    final v2Dirs = _listFlutterBuildSubdirs(incremental.outDir);
+    final staleDirs = v1Dirs.where(v2Dirs.contains).toList();
+    step.check(
+      'stale flutter_build/<v1-hash>/ directories completely removed (no empty dirs)',
+      v2Dirs.length == 2 && staleDirs.isEmpty,
+      'v1=$v1Dirs v2=$v2Dirs',
+    );
+
+    final incrHashes = incremental.fileHashes();
+    final cleanHashes = fresh.fileHashes();
+    // dart2wasm embeds absolute file:///<srcDir>/... URIs in .wasm.map, so two
+    // builds in different srcDirs legitimately produce different <wasm-hash>
+    // directory names even when all runtime code bytes match.
+    final incrFiles = _normalizedNonVolatileFiles(incrHashes.keys);
+    final cleanFiles = _normalizedNonVolatileFiles(cleanHashes.keys);
+    final extra = incrFiles.difference(cleanFiles).toList()..sort();
+    final missing = cleanFiles.difference(incrFiles).toList()..sort();
+    step.check(
+      'incremental v2 output matches clean v2 file set (no extra or missing files)',
+      extra.isEmpty && missing.isEmpty,
+      'extra=${extra.take(5).join(', ')} missing=${missing.take(5).join(', ')}',
+    );
+    _verifyRuntimeBytesMatch(step, incrHashes, cleanHashes);
+  }
+
+  static Set<String> _normalizedNonVolatileFiles(Iterable<String> files) =>
+      files
+          .where((f) => !_volatileFiles.contains(f))
+          .map(_normalizeBuildDir)
+          .toSet();
+
+  static void _verifyRuntimeBytesMatch(
+    Step step,
+    Map<String, String> incrHashes,
+    Map<String, String> cleanHashes,
+  ) {
+    final incrRuntime = _extractNormalizedRuntimeHashes(incrHashes);
+    final cleanRuntime = _extractNormalizedRuntimeHashes(cleanHashes);
+    final diffs = <String>[
+      for (final key in <String>{...incrRuntime.keys, ...cleanRuntime.keys})
+        if (incrRuntime[key] != cleanRuntime[key]) key,
+    ]..sort();
+    step.check(
+      'incremental v2 compiled JS/Wasm runtime bytes match clean v2 build',
+      incrRuntime.isNotEmpty && diffs.isEmpty,
+      diffs.join(', '),
+    );
+  }
+
+  static Map<String, String> _extractNormalizedRuntimeHashes(
+    Map<String, String> hashes,
+  ) => <String, String>{
+    for (final entry in hashes.entries)
+      if (entry.key.startsWith('flutter_build/') && !entry.key.endsWith('.map'))
+        _normalizeBuildDir(entry.key): entry.value,
+  };
+
+  static void _verifyPlainToggle(Step step, BuildResult plain) {
+    step.check('plain build succeeded', plain.succeeded, plain.stderr.trim());
+    if (!plain.succeeded) return;
+    final fbDir = Directory(p.join(plain.outDir.path, 'flutter_build'));
+    step.check(
       'flutter_build/ directory is completely removed',
       !fbDir.existsSync(),
       fbDir.existsSync()
-          ? _listFlutterBuildSubdirs(b4Plain.outDir).join(', ')
+          ? _listFlutterBuildSubdirs(plain.outDir).join(', ')
           : '',
     );
-    final plainFiles = b4Plain.fileHashes().keys.toSet();
-    step3.check(
+    final plainFiles = plain.fileHashes().keys.toSet();
+    final hasPlainParts = plainFiles.any(
+      (f) => !f.contains('/') && f.endsWith('.part.js'),
+    );
+    final hasPlainModules = plainFiles.any(
+      (f) => !f.contains('/') && f.contains('_module') && f.endsWith('.wasm'),
+    );
+    step.check(
       'unhashed deferred JS + Wasm outputs exist at root and precache_manifest.json is removed',
       plainFiles.contains('main.dart.js') &&
-          plainFiles.any((f) => !f.contains('/') && f.endsWith('.part.js')) &&
+          hasPlainParts &&
           plainFiles.contains('main.dart.wasm') &&
-          plainFiles.any(
-            (f) =>
-                !f.contains('/') &&
-                f.contains('_module') &&
-                f.endsWith('.wasm'),
-          ) &&
+          hasPlainModules &&
           plainFiles.contains('main.dart.mjs') &&
           !plainFiles.contains('precache_manifest.json'),
       plainFiles
