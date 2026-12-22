@@ -171,6 +171,112 @@ void main() {
           }
         },
       );
+
+      test('serves Design B flutter_build/** immutable and excludes it from SPA rewrites on real firebase emulator', () async {
+        final Directory buildDir = Directory(
+          p.join(tempDir.path, 'design_b_build'),
+        )..createSync(recursive: true);
+        void writeFile(String rel, String content) {
+          final File f = File(p.join(buildDir.path, rel));
+          f.parent.createSync(recursive: true);
+          f.writeAsStringSync(content);
+        }
+
+        writeFile(
+          'index.html',
+          '<!DOCTYPE html><html><body>Design B</body></html>',
+        );
+        writeFile('flutter_bootstrap.js', '''
+_flutter.buildConfig = {
+  "builds": [
+    {
+      "compileTarget": "dart2wasm",
+      "renderer": "skwasm",
+      "mainWasmPath": "flutter_build/aaaa1111/main.dart.wasm",
+      "jsSupportRuntimePath": "flutter_build/aaaa1111/main.dart.mjs"
+    },
+    {
+      "compileTarget": "dart2js",
+      "renderer": "canvaskit",
+      "mainJsPath": "flutter_build/bbbb2222/main.dart.js"
+    }
+  ],
+  "assetManifest": "AssetManifest.bin.10579154.json",
+  "fontManifest": "FontManifest.e5f60718.json"
+};
+''');
+        writeFile(
+          'flutter_build/aaaa1111/main.dart.wasm',
+          '\x00asm\x01\x00\x00\x00${'w' * 2048}',
+        );
+        writeFile(
+          'flutter_build/aaaa1111/main.dart_module1.wasm',
+          '\x00asm\x01\x00\x00\x00${'d' * 2048}',
+        );
+        writeFile(
+          'flutter_build/aaaa1111/main.dart.mjs',
+          'export const instantiate = () => {}; // ${'m' * 2048}',
+        );
+        writeFile(
+          'flutter_build/bbbb2222/main.dart.js',
+          'console.log("v1"); // ${'j' * 2048}',
+        );
+        writeFile(
+          'flutter_build/bbbb2222/main.dart.js_1.part.js',
+          'console.log("part1"); // ${'p' * 2048}',
+        );
+        writeFile('assets/AssetManifest.bin.10579154.json', '{"assets":[]}');
+        writeFile('assets/FontManifest.e5f60718.json', '[]');
+
+        final HostingServer host = HostingServer(
+          policy: HeaderPolicy.firebaseRules,
+          spaRewrite: true,
+          useFirebaseEmulator: true,
+        );
+        await host.start();
+        try {
+          await host.deployAtomic(buildDir);
+
+          final http.Response deferredWasm = await http.get(
+            host.baseUri.resolve(
+              'flutter_build/aaaa1111/main.dart_module1.wasm',
+            ),
+          );
+          expect(deferredWasm.statusCode, 200);
+          expect(
+            deferredWasm.headers['cache-control'],
+            'public, max-age=31536000, immutable',
+          );
+
+          final http.Response missingBuildWasm = await http.get(
+            host.baseUri.resolve('flutter_build/00000000/main.dart.wasm'),
+          );
+          expect(missingBuildWasm.statusCode, 404);
+
+          final http.Response clientRoute = await http.get(
+            host.baseUri.resolve('app/settings'),
+          );
+          expect(clientRoute.statusCode, 200);
+          expect(clientRoute.headers['content-type'], contains('text/html'));
+
+          final CheckReport report = await UrlChecker(
+            host.baseUri.toString(),
+            requireWasm: true,
+          ).analyze();
+          expect(
+            report.hasErrors,
+            isFalse,
+            reason: report.findings.map((f) => f.toString()).join('\n'),
+          );
+          expect(
+            report.hasWarnings,
+            isFalse,
+            reason: report.findings.map((f) => f.toString()).join('\n'),
+          );
+        } finally {
+          await host.stop();
+        }
+      });
     },
   );
 }

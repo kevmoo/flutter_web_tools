@@ -7,6 +7,23 @@ import 'package:path/path.dart' as p;
 import 'findings.dart';
 import 'wrapper_detector.dart';
 
+final RegExp _hashedFilenamePattern = RegExp(r'\.[0-9a-f]{8,64}\.');
+final RegExp _flutterBuildHashedDirPattern = RegExp(
+  r'(?:^|/)flutter_build/[0-9a-f]{8,64}/[^/]+',
+);
+final RegExp _flutterBuildHashedRelativePattern = RegExp(
+  r'^flutter_build/[0-9a-f]{8,64}/[^/]+(?:/[^/]+)*$',
+);
+
+/// Whether [path] (ignoring query/fragment) carries a content hash, either in
+/// its filename (legacy `main.dart.<hash>.js`, hashed `assets/`) or inside a
+/// Design B `flutter_build/<hash>/` directory.
+bool isContentHashedPath(String path) {
+  final clean = stripQueryAndFragment(path);
+  return _hashedFilenamePattern.hasMatch(clean) ||
+      _flutterBuildHashedDirPattern.hasMatch(clean);
+}
+
 /// Strips any `?query` or `#fragment` suffix from [path] for filename checks.
 String stripQueryAndFragment(String path) {
   final queryIdx = path.indexOf('?');
@@ -255,12 +272,12 @@ final class UrlChecker {
   final bool requireWasm;
   final bool verbose;
 
-  static final RegExp _hashedPattern = RegExp(r'\.[0-9a-f]{8,64}\.');
   static final RegExp _hashedEntryFilenamePattern = RegExp(
     r'\.[0-9a-f]{8,64}(\.|$)',
   );
+  static final RegExp _hexHashPattern = RegExp(r'^[0-9a-f]{8,64}$');
   static final RegExp _mainEntrypointPattern = RegExp(
-    r'^main\.dart(\.[0-9a-f]{8,64})?\.(js|wasm|mjs)$',
+    r'^(?:flutter_build/[0-9a-f]{8,64}/)?main\.dart(\.[0-9a-f]{8,64})?\.(js|wasm|mjs)$',
   );
 
   static Future<void> checkUrl(
@@ -613,7 +630,7 @@ final class UrlChecker {
     final target = _AssetTarget(
       label: 'mainJsPath',
       path: directJsPath,
-      isHashed: _hashedPattern.hasMatch(stripQueryAndFragment(directJsPath)),
+      isHashed: isContentHashedPath(directJsPath),
       isManifest: false,
     );
     final detected = await _probeAssetTarget(
@@ -951,13 +968,34 @@ final class UrlChecker {
       }
     }
     if (activeEntrypoints.isEmpty) return issues;
+    final activeBuildDirs = <String>{
+      for (final path in activeEntrypoints)
+        if (_flutterBuildDirPrefix(path) case final String prefix) prefix,
+    };
     for (final url in manifestUrls) {
       if (_mainEntrypointPattern.hasMatch(url) &&
           !activeEntrypoints.contains(url)) {
         issues.add('$url (stale entrypoint not in flutter_bootstrap.js)');
+      } else if (_isStaleFlutterBuildArtifact(url, activeBuildDirs)) {
+        issues.add('$url (stale flutter_build artifact not in active build)');
       }
     }
     return issues;
+  }
+
+  static String? _flutterBuildDirPrefix(String url) {
+    if (!_flutterBuildHashedRelativePattern.hasMatch(url)) return null;
+    final segments = url.split('/');
+    return '${segments[0]}/${segments[1]}';
+  }
+
+  static bool _isStaleFlutterBuildArtifact(
+    String url,
+    Set<String> activeBuildDirs,
+  ) {
+    if (activeBuildDirs.isEmpty) return false;
+    final prefix = _flutterBuildDirPrefix(url);
+    return prefix != null && !activeBuildDirs.contains(prefix);
   }
 
   static String? _validatePrecacheManifestEntry(
@@ -974,17 +1012,28 @@ final class UrlChecker {
       if (_isExcludedPrecacheArtifact(cleanUrl)) {
         return '$cleanUrl (non-runtime artifact must be excluded)';
       }
-      final basename = p.url.basename(cleanUrl);
-      final hashMatchesFilename =
-          basename.contains('.$rawHash.') || basename.endsWith('.$rawHash');
-      final hasFilenameHash = _hashedEntryFilenamePattern.hasMatch(basename);
-      if (rawUrlHashed != hashMatchesFilename ||
-          (hasFilenameHash && !rawUrlHashed)) {
+      if (!_isValidPrecacheUrlHashed(cleanUrl, rawHash, rawUrlHashed)) {
         return '$cleanUrl (hash=$rawHash, urlHashed=$rawUrlHashed)';
       }
       return null;
     }
     return 'malformed entry ($entry)';
+  }
+
+  static bool _isValidPrecacheUrlHashed(
+    String cleanUrl,
+    String rawHash,
+    bool rawUrlHashed,
+  ) {
+    if (_flutterBuildHashedRelativePattern.hasMatch(cleanUrl)) {
+      return rawUrlHashed && _hexHashPattern.hasMatch(rawHash);
+    }
+    final basename = p.url.basename(cleanUrl);
+    final hashMatchesFilename =
+        basename.contains('.$rawHash.') || basename.endsWith('.$rawHash');
+    final hasFilenameHash = _hashedEntryFilenamePattern.hasMatch(basename);
+    return rawUrlHashed == hashMatchesFilename &&
+        (!hasFilenameHash || rawUrlHashed);
   }
 
   static bool _isExcludedPrecacheArtifact(String url) =>
@@ -998,11 +1047,20 @@ final class UrlChecker {
     required List<CheckFinding> findings,
     required _ArtifactCollector artifacts,
   }) async {
-    const missingProbes = <String>[
-      'main.dart.00000000.js',
-      'main.dart.00000000.wasm',
-      'assets/__cache_check_missing__.00000000.png',
-    ];
+    final usesFlutterBuildDir = artifacts.assetResponses.keys.any(
+      _flutterBuildHashedRelativePattern.hasMatch,
+    );
+    final missingProbes = usesFlutterBuildDir
+        ? const <String>[
+            'flutter_build/00000000/main.dart.js',
+            'flutter_build/00000000/main.dart.wasm',
+            'assets/__cache_check_missing__.00000000.png',
+          ]
+        : const <String>[
+            'main.dart.00000000.js',
+            'main.dart.00000000.wasm',
+            'assets/__cache_check_missing__.00000000.png',
+          ];
     var detected = currentPlatform;
     for (final probePath in missingProbes) {
       final probeResp = await _client.get(baseUri.resolve(probePath));
@@ -1450,7 +1508,7 @@ final class UrlChecker {
         _AssetTarget(
           label: label,
           path: cleanPath,
-          isHashed: _hashedPattern.hasMatch(stripQueryAndFragment(cleanPath)),
+          isHashed: isContentHashedPath(cleanPath),
           isManifest: false,
         ),
       );
@@ -1471,9 +1529,7 @@ final class UrlChecker {
         _AssetTarget(
           label: label,
           path: resolvedPath,
-          isHashed: _hashedPattern.hasMatch(
-            stripQueryAndFragment(resolvedPath),
-          ),
+          isHashed: isContentHashedPath(resolvedPath),
           isManifest: true,
         ),
       );

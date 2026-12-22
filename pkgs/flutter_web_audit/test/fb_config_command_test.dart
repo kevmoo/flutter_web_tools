@@ -10,7 +10,7 @@ import 'package:test_descriptor/test_descriptor.dart' as d;
 import 'package:test_process/test_process.dart';
 
 void main() {
-  test('fb-config generates 5-rule last-match-wins stack with max-age=0, '
+  test('fb-config generates 6-rule last-match-wins stack with max-age=0, '
       'must-revalidate', () async {
     final targetFile = '${d.sandbox}/firebase.json';
 
@@ -44,10 +44,11 @@ void main() {
     );
 
     final headers = hosting['headers']! as List<Object?>;
-    expect(headers, hasLength(5));
+    expect(headers, hasLength(6));
 
     final expectedRules = <(String, String)>[
       ('**', 'max-age=0, must-revalidate'),
+      ('flutter_build/**', 'public, max-age=31536000, immutable'),
       ('**/main.dart.*.{js,wasm,mjs}', 'public, max-age=31536000, immutable'),
       ('assets/**', 'public, max-age=31536000, immutable'),
       (
@@ -137,12 +138,12 @@ void main() {
     final config = jsonDecode(rawJson) as Map<String, Object?>;
     final hosting = config['hosting']! as Map<String, Object?>;
     final headers = hosting['headers']! as List<Object?>;
-    expect(headers, hasLength(5));
+    expect(headers, hasLength(6));
   });
 
   test(
-    'fb-config appends --web-content-hash and tightens unguarded SPA rewrite '
-    '"**" -> "/index.html" to exclude static assets (F-05)',
+    'fb-config appends --web-content-hash and tightens unguarded SPA '
+    'rewrite "**" -> "/index.html" to exclude static assets (F-05)',
     () async {
       await d
           .file(
@@ -192,7 +193,8 @@ void main() {
         rewrites[0],
         containsPair(
           'source',
-          '!(/assets/**|/canvaskit/**|/icons/**|/main.dart.*)',
+          '/{,!(assets|canvaskit|flutter_build|icons|main.dart.*),'
+              '!(assets|canvaskit|flutter_build|icons|main.dart.*)/**}',
         ),
       );
 
@@ -307,6 +309,6 @@ void main() {
       (hosting[0]! as Map<String, Object?>).containsKey('headers'),
       isFalse,
     );
-    expect((hosting[1]! as Map<String, Object?>)['headers'], hasLength(5));
+    expect((hosting[1]! as Map<String, Object?>)['headers'], hasLength(6));
   });
 }

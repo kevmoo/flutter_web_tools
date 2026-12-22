@@ -5,5 +5,6 @@ export 'src/hosting.dart';
 export 'src/legacy_sw.dart';
 export 'src/scenario.dart';
 export 'src/scenarios.dart';
+export 'src/scenarios_deferred.dart';
 export 'src/scenarios_flag_toggle.dart';
 export 'src/scenarios_variants.dart';

@@ -65,6 +65,30 @@ void main() {
       expect(standard.key, contains('target-main'));
       expect(deferred.key, contains('target-main_deferred'));
     });
+
+    test(
+      'includes staticAssetsUrl in key and normalizes FlutterSdk.fromPath',
+      () {
+        const opts = BuildOptions(version: 'v1', staticAssetsUrl: '/cdn/');
+        expect(opts.key, contains('staticassets--cdn-'));
+
+        final sdkFromBin = FlutterSdk.fromPath(
+          '/opt/flutter_custom/bin/flutter',
+        );
+        expect(sdkFromBin.label, 'flutter_custom');
+        expect(sdkFromBin.root.path, '/opt/flutter_custom');
+        expect(sdkFromBin.flutterBin, '/opt/flutter_custom/bin/flutter');
+
+        final sdkFromRoot = FlutterSdk.fromPath(
+          '/opt/flutter_custom',
+          globalArgs: const <String>['--local-web-sdk=wasm_release'],
+        );
+        expect(sdkFromRoot.label, 'flutter_custom');
+        expect(sdkFromRoot.globalArgs, const <String>[
+          '--local-web-sdk=wasm_release',
+        ]);
+      },
+    );
   });
 
   group('isMainEntrypoint', () {
@@ -72,9 +96,20 @@ void main() {
       for (final ext in ['js', 'wasm', 'mjs']) {
         expect(isMainEntrypoint('main.dart.$ext'), isTrue);
         expect(isMainEntrypoint('main.dart.deadbeef.$ext'), isTrue);
+        expect(
+          isMainEntrypoint('flutter_build/deadbeef/main.dart.$ext'),
+          isTrue,
+        );
         expect(isMainEntrypoint('main.dart.$ext', jsOnly: true), ext == 'js');
         expect(
           isMainEntrypoint('main.dart.deadbeef.$ext', jsOnly: true),
+          ext == 'js',
+        );
+        expect(
+          isMainEntrypoint(
+            'flutter_build/deadbeef/main.dart.$ext',
+            jsOnly: true,
+          ),
           ext == 'js',
         );
       }
@@ -87,6 +122,11 @@ void main() {
         'main.dart.deadbeef0.js',
         'main.dart.deadbeeg.js',
         'assets/main.dart.js',
+        'flutter_build/deadbeef/main.dart.js_1.part.js',
+        'flutter_build/deadbeef/main.dart_module1.wasm',
+        'flutter_build/deadbeef/main.dart.js.map',
+        'flutter_build/DEADBEEF/main.dart.js',
+        'flutter_build/main.dart.js',
       ]) {
         expect(isMainEntrypoint(invalid), isFalse, reason: invalid);
         expect(
@@ -95,6 +135,18 @@ void main() {
           reason: invalid,
         );
       }
+
+      expect(
+        isFlutterBuildHashedPath(
+          'flutter_build/deadbeef/main.dart.js_1.part.js',
+        ),
+        isTrue,
+      );
+      expect(
+        flutterBuildHashOf('flutter_build/deadbeef/main.dart.js_1.part.js'),
+        'deadbeef',
+      );
+      expect(flutterBuildHashOf('main.dart.deadbeef.js'), isNull);
     });
   });
 
@@ -112,7 +164,13 @@ void main() {
         'main.dart.deadbeef.wasm',
         'main.dart.deadbeef.mjs',
         'main.dart.01234567.js',
+        'flutter_build/aaaa1111/main.dart.wasm',
+        'flutter_build/aaaa1111/main.dart.mjs',
+        'flutter_build/bbbb2222/main.dart.js',
         // Negative cases.
+        'flutter_build/aaaa1111/main.dart_module1.wasm',
+        'flutter_build/bbbb2222/main.dart.js_1.part.js',
+        'flutter_build/bbbb2222/main.dart.js.map',
         'main.dart.support.js',
         'main.dart.1.part.js',
         'main.dart.DEADBEEF.js',
@@ -140,6 +198,9 @@ void main() {
       );
 
       expect(result.entrypoints(), [
+        'flutter_build/aaaa1111/main.dart.mjs',
+        'flutter_build/aaaa1111/main.dart.wasm',
+        'flutter_build/bbbb2222/main.dart.js',
         'main.dart.01234567.js',
         'main.dart.deadbeef.js',
         'main.dart.deadbeef.mjs',

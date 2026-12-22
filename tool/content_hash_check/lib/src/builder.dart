@@ -9,10 +9,14 @@ import 'legacy_sw.dart';
 
 /// A Flutter SDK checkout to build with.
 class FlutterSdk {
-  FlutterSdk(this.label, this.root);
+  FlutterSdk(this.label, this.root, {this.globalArgs = const <String>[]});
 
   final String label;
   final Directory root;
+
+  /// Top-level `flutter` CLI arguments placed before `build web` (e.g.
+  /// `--local-web-sdk=wasm_release`).
+  final List<String> globalArgs;
 
   String get flutterBin => p.join(root.path, 'bin', 'flutter');
 
@@ -26,27 +30,47 @@ class FlutterSdk {
     return Directory(cleaned);
   }
 
+  /// Creates an SDK handle from either a Flutter SDK root or `.../bin/flutter`.
+  static FlutterSdk fromPath(
+    String rawPath, {
+    String? label,
+    List<String> globalArgs = const <String>[],
+  }) {
+    final Directory root = _normalizeSdkRoot(rawPath);
+    final String effectiveLabel = (label != null && label.isNotEmpty)
+        ? label
+        : p.basename(root.path);
+    return FlutterSdk(effectiveLabel, root, globalArgs: globalArgs);
+  }
+
   /// `master` = what ships today (Phase 1 only).
-  static FlutterSdk master() => FlutterSdk(
-    'master',
-    _normalizeSdkRoot(
-      Platform.environment['CONTENT_HASH_FLUTTER_MASTER'] ??
-          p.join(_home(), 'github', 'flutter'),
-    ),
-  );
+  static FlutterSdk master({List<String> globalArgs = const <String>[]}) =>
+      FlutterSdk(
+        'master',
+        _normalizeSdkRoot(
+          Platform.environment['CONTENT_HASH_FLUTTER_MASTER'] ??
+              p.join(_home(), 'github', 'flutter'),
+        ),
+        globalArgs: globalArgs,
+      );
 
   /// The `web-content-hash-phase-3` branch (Phases 1–3).
-  static FlutterSdk phase3() => FlutterSdk(
-    'phase3',
-    _normalizeSdkRoot(
-      Platform.environment['CONTENT_HASH_FLUTTER_PHASE3'] ??
-          p.join(_home(), 'github', '_flutter-web-content-hash-phase-3'),
-    ),
-  );
+  static FlutterSdk phase3({List<String> globalArgs = const <String>[]}) =>
+      FlutterSdk(
+        'phase3',
+        _normalizeSdkRoot(
+          Platform.environment['CONTENT_HASH_FLUTTER_PHASE3'] ??
+              p.join(_home(), 'github', '_flutter-web-content-hash-phase-3'),
+        ),
+        globalArgs: globalArgs,
+      );
 
-  static FlutterSdk byLabel(String label) => switch (label) {
-    'master' => master(),
-    'phase3' => phase3(),
+  static FlutterSdk byLabel(
+    String label, {
+    List<String> globalArgs = const <String>[],
+  }) => switch (label) {
+    'master' => master(globalArgs: globalArgs),
+    'phase3' => phase3(globalArgs: globalArgs),
     _ => throw ArgumentError.value(label, 'label', 'expected master|phase3'),
   };
 
@@ -69,6 +93,7 @@ class BuildOptions {
     this.wasm = false,
     this.sourceMaps = false,
     this.baseHref,
+    this.staticAssetsUrl,
     this.pwaStrategy = 'offline-first',
     this.flavor,
     this.legacyServiceWorker = false,
@@ -87,6 +112,7 @@ class BuildOptions {
   final bool wasm;
   final bool sourceMaps;
   final String? baseHref;
+  final String? staticAssetsUrl;
   final String pwaStrategy;
   final String? flavor;
 
@@ -122,6 +148,7 @@ class BuildOptions {
     if (sourceMaps) 'sourcemaps',
     // No '=' anywhere: dart2js splits `--packages=<path>` on it.
     if (baseHref != null) 'base-$baseHref',
+    if (staticAssetsUrl != null) 'staticassets-$staticAssetsUrl',
     'pwa-$pwaStrategy',
     if (flavor != null) 'flavor-$flavor',
     if (legacyServiceWorker) 'legacysw',
@@ -172,12 +199,15 @@ class BuildResult {
     return out;
   }
 
-  /// The compiled JS/Wasm entrypoint basenames (hashed or not).
+  /// The compiled JS/Wasm entrypoint relative POSIX paths (hashed or not).
   List<String> entrypoints() =>
       outDir
-          .listSync()
+          .listSync(recursive: true)
           .whereType<File>()
-          .map((f) => p.basename(f.path))
+          .map(
+            (f) =>
+                p.posix.joinAll(p.split(p.relative(f.path, from: outDir.path))),
+          )
           .where(isMainEntrypoint)
           .toList()
         ..sort();
@@ -243,7 +273,10 @@ class Builder {
     _prepareSourceVariant(srcDir, options);
 
     final String outArg = _resolveOutputArg(options, srcDir, outDir);
-    final List<String> args = _buildFlutterArgs(options, outArg);
+    final List<String> args = <String>[
+      ...sdk.globalArgs,
+      ..._buildFlutterArgs(options, outArg),
+    ];
     final DateTime started = DateTime.now();
     final ProcessResult res = await Process.run(
       sdk.flutterBin,
@@ -406,6 +439,8 @@ class Builder {
         if (options.wasm) '--wasm',
         if (options.sourceMaps) '--source-maps',
         if (options.baseHref != null) '--base-href=${options.baseHref}',
+        if (options.staticAssetsUrl != null)
+          '--static-assets-url=${options.staticAssetsUrl}',
         if (options.flavor != null) '--flavor=${options.flavor}',
         if (options.target != null) '--target=${options.target}',
         ...options.extraArgs,

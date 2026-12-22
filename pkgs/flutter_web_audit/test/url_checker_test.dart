@@ -10,6 +10,7 @@ void main() {
   _registerW02Tests();
   _registerE02Tests();
   _registerF08Tests();
+  _registerDesignBTests();
   _registerMissingBootloaderTests();
   _registerCustomDirectLoaderTests();
 }
@@ -1205,3 +1206,320 @@ http.Client _buildPrecacheManifestClient({
     mjsContentType: 'text/javascript',
   );
 });
+
+void _registerDesignBTests() {
+  group('Design B: flutter_build/<hash>/ layout & deferred loading', () {
+    const validDesignBManifest = '''
+{
+  "version": 1,
+  "entries": [
+    {"url": "index.html", "hash": "11111111", "size": 13, "urlHashed": false},
+    {"url": "flutter_bootstrap.js", "hash": "22222222", "size": 100, "urlHashed": false},
+    {"url": "flutter_build/aaaa1111/main.dart.wasm", "hash": "5f77f974", "size": 8, "urlHashed": true},
+    {"url": "flutter_build/aaaa1111/main.dart_module1.wasm", "hash": "66778899", "size": 8, "urlHashed": true},
+    {"url": "flutter_build/aaaa1111/main.dart.mjs", "hash": "db41cfdb", "size": 36, "urlHashed": true},
+    {"url": "flutter_build/bbbb2222/main.dart.js", "hash": "785ea741", "size": 19, "urlHashed": true},
+    {"url": "flutter_build/bbbb2222/main.dart.js_1.part.js", "hash": "99aabbcc", "size": 19, "urlHashed": true},
+    {"url": "assets/AssetManifest.bin.10579154.json", "hash": "10579154", "size": 2, "urlHashed": true},
+    {"url": "assets/FontManifest.e5f60718.json", "hash": "e5f60718", "size": 2, "urlHashed": true}
+  ]
+}
+''';
+
+    http.Client buildDesignBClient({
+      String flutterBuildCacheControl = 'public, max-age=31536000, immutable',
+      String manifestBody = validDesignBManifest,
+      bool spaFallbackOnFlutterBuildMissing = false,
+    }) => MockClient((http.Request request) async {
+      final path = request.url.path;
+      if (path == '/index.html' || path == '/') {
+        return http.Response(
+          '<html></html>',
+          request.headers['if-none-match'] == '"v1"' ? 304 : 200,
+          headers: <String, String>{
+            'cache-control': 'max-age=0, must-revalidate',
+            'etag': '"v1"',
+            'content-type': 'text/html; charset=utf-8',
+          },
+        );
+      }
+      if (path == '/flutter_bootstrap.js') {
+        return http.Response(
+          '_flutter.buildConfig = {"builds": [ '
+          '{"compileTarget": "dart2wasm", '
+          '"mainWasmPath": "flutter_build/aaaa1111/main.dart.wasm", '
+          '"jsSupportRuntimePath": "flutter_build/aaaa1111/main.dart.mjs"}, '
+          '{"compileTarget": "dart2js", '
+          '"mainJsPath": "flutter_build/bbbb2222/main.dart.js"}], '
+          '"assetManifest": "AssetManifest.bin.10579154.json", '
+          '"fontManifest": "FontManifest.e5f60718.json"};',
+          200,
+          headers: <String, String>{
+            'cache-control': 'max-age=0, must-revalidate',
+            'content-type': 'text/javascript',
+          },
+        );
+      }
+      if (path == '/flutter_build/aaaa1111/main.dart.wasm') {
+        return http.Response(
+          'wasm',
+          200,
+          headers: <String, String>{
+            'cache-control': flutterBuildCacheControl,
+            'content-type': 'application/wasm',
+          },
+        );
+      }
+      if (path == '/flutter_build/aaaa1111/main.dart.mjs' ||
+          path == '/flutter_build/bbbb2222/main.dart.js') {
+        return http.Response(
+          'console.log("ok");',
+          200,
+          headers: <String, String>{
+            'cache-control': flutterBuildCacheControl,
+            'content-type': 'text/javascript',
+          },
+        );
+      }
+      if (path == '/assets/AssetManifest.bin.10579154.json' ||
+          path == '/assets/FontManifest.e5f60718.json') {
+        return http.Response(
+          '{}',
+          200,
+          headers: <String, String>{
+            'cache-control': 'public, max-age=31536000, immutable',
+            'content-type': 'application/json',
+          },
+        );
+      }
+      if (path == '/precache_manifest.json') {
+        return http.Response(
+          manifestBody,
+          200,
+          headers: <String, String>{
+            'cache-control': 'max-age=0, must-revalidate',
+            'content-type': 'application/json',
+          },
+        );
+      }
+      if (spaFallbackOnFlutterBuildMissing &&
+          path.startsWith('/flutter_build/00000000/')) {
+        return http.Response(
+          '<!DOCTYPE html><html></html>',
+          200,
+          headers: <String, String>{
+            'cache-control': 'max-age=0, must-revalidate',
+            'content-type': 'text/html; charset=utf-8',
+          },
+        );
+      }
+      return http.Response(
+        'Not Found',
+        404,
+        headers: <String, String>{
+          'cache-control': 'max-age=0, must-revalidate',
+        },
+      );
+    });
+
+    test('passes W-01, F-03, F-05, F-06, F-08 cleanly on Design B layout with '
+        'deferred chunks in precache_manifest.json', () async {
+      final report = await UrlChecker(
+        'https://example.com',
+        client: buildDesignBClient(),
+        minCompressionBytes: 100000,
+      ).analyze();
+
+      expect(report.hasFailures, isFalse, reason: '${report.findings}');
+      expect(report.hasWarnings, isFalse, reason: '${report.findings}');
+      expect(report.artifacts?.hasHashedAssets, isTrue);
+      expect(
+        report.findings,
+        containsAll(<Matcher>[
+          isCheckFinding(
+            ruleId: .wasmBuildTarget,
+            severity: .ok,
+            message: contains('flutter_build/aaaa1111/main.dart.wasm'),
+          ),
+          isCheckFinding(
+            ruleId: .hashedAssetCacheHeader,
+            path: 'flutter_build/aaaa1111/main.dart.wasm',
+            severity: .ok,
+          ),
+          isCheckFinding(
+            ruleId: .hashedAssetCacheHeader,
+            path: 'flutter_build/bbbb2222/main.dart.js',
+            severity: .ok,
+          ),
+          isCheckFinding(
+            ruleId: .spaRewritePoisoning,
+            path: 'flutter_build/00000000/main.dart.wasm',
+            severity: .ok,
+          ),
+          isCheckFinding(
+            ruleId: .precacheManifestIntegrity,
+            path: 'precache_manifest.json',
+            severity: .ok,
+          ),
+        ]),
+      );
+    });
+
+    test(
+      'fails F-03 when flutter_build/<hash>/ assets lack immutable caching '
+      'and fails F-05 when SPA rewrite does not exclude flutter_build/**',
+      () async {
+        final report = await UrlChecker(
+          'https://example.com',
+          client: buildDesignBClient(
+            flutterBuildCacheControl: 'max-age=3600',
+            spaFallbackOnFlutterBuildMissing: true,
+          ),
+          minCompressionBytes: 100000,
+        ).analyze();
+
+        expect(report.hasFailures, isTrue);
+        expect(
+          report.findings,
+          containsAll(<Matcher>[
+            isCheckFinding(
+              ruleId: .hashedAssetCacheHeader,
+              path: 'flutter_build/aaaa1111/main.dart.wasm',
+              severity: .fail,
+            ),
+            isCheckFinding(
+              ruleId: .hashedAssetCacheHeader,
+              path: 'flutter_build/bbbb2222/main.dart.js',
+              severity: .fail,
+            ),
+            isCheckFinding(
+              ruleId: .spaRewritePoisoning,
+              path: 'flutter_build/00000000/main.dart.wasm',
+              severity: .fail,
+            ),
+            isCheckFinding(
+              ruleId: .spaRewritePoisoning,
+              path: 'flutter_build/00000000/main.dart.js',
+              severity: .fail,
+            ),
+          ]),
+        );
+      },
+    );
+
+    test('fails F-08 on Design B urlHashed:false, .map leak, or stale '
+        'flutter_build/<old-hash>/ entries', () async {
+      const brokenDesignBManifest = '''
+{
+  "version": 1,
+  "entries": [
+    {"url": "flutter_build/aaaa1111/main.dart.wasm", "hash": "5f77f974", "size": 8, "urlHashed": true},
+    {"url": "flutter_build/aaaa1111/main.dart.mjs", "hash": "db41cfdb", "size": 36, "urlHashed": true},
+    {"url": "flutter_build/bbbb2222/main.dart.js", "hash": "785ea741", "size": 19, "urlHashed": true},
+    {"url": "flutter_build/bbbb2222/main.dart.js_1.part.js", "hash": "99aabbcc", "size": 19, "urlHashed": false},
+    {"url": "flutter_build/aaaa1111/main.dart.wasm.map", "hash": "deadbeef", "size": 19, "urlHashed": true},
+    {"url": "flutter_build/deadbeef/main.dart_module1.wasm", "hash": "12345678", "size": 8, "urlHashed": true}
+  ]
+}
+''';
+      final report = await UrlChecker(
+        'https://example.com',
+        client: buildDesignBClient(manifestBody: brokenDesignBManifest),
+        minCompressionBytes: 100000,
+      ).analyze();
+
+      expect(
+        report.findings,
+        contains(
+          isCheckFinding(
+            ruleId: .precacheManifestIntegrity,
+            path: 'precache_manifest.json',
+            severity: .fail,
+            message: allOf(
+              contains('flutter_build/bbbb2222/main.dart.js_1.part.js'),
+              contains('flutter_build/aaaa1111/main.dart.wasm.map'),
+              contains('flutter_build/deadbeef/main.dart_module1.wasm'),
+            ),
+          ),
+        ),
+      );
+    });
+
+    test('still flags unhashed root main.dart.js and non-hex flutter_build/ '
+        'paths as unhashed', () async {
+      final client = MockClient((http.Request request) async {
+        final path = request.url.path;
+        if (path == '/index.html' || path == '/') {
+          return http.Response(
+            '<html></html>',
+            200,
+            headers: <String, String>{
+              'cache-control': 'max-age=0, must-revalidate',
+              'etag': '"v1"',
+            },
+          );
+        }
+        if (path == '/flutter_bootstrap.js') {
+          return http.Response(
+            '_flutter.buildConfig = {"builds": [ '
+            '{"compileTarget": "dart2wasm", '
+            '"mainWasmPath": "flutter_build/not-hex!/main.dart.wasm", '
+            '"jsSupportRuntimePath": "main.dart.mjs"}, '
+            '{"compileTarget": "dart2js", "mainJsPath": "main.dart.js"}]};',
+            200,
+            headers: <String, String>{
+              'cache-control': 'max-age=0, must-revalidate',
+              'content-type': 'text/javascript',
+            },
+          );
+        }
+        if (path == '/flutter_build/not-hex!/main.dart.wasm' ||
+            path == '/main.dart.mjs' ||
+            path == '/main.dart.js') {
+          return http.Response(
+            'x',
+            200,
+            headers: <String, String>{
+              'cache-control': 'public, max-age=31536000, immutable',
+              'content-type': path.endsWith('.wasm')
+                  ? 'application/wasm'
+                  : 'text/javascript',
+            },
+          );
+        }
+        return http.Response(
+          'Not Found',
+          404,
+          headers: <String, String>{
+            'cache-control': 'max-age=0, must-revalidate',
+          },
+        );
+      });
+
+      final report = await UrlChecker(
+        'https://example.com',
+        client: client,
+        minCompressionBytes: 100000,
+      ).analyze();
+
+      expect(report.artifacts?.hasHashedAssets, isFalse);
+      expect(
+        report.findings,
+        containsAll(<Matcher>[
+          isCheckFinding(
+            ruleId: .hashedAssetCacheHeader,
+            path: 'flutter_build/not-hex!/main.dart.wasm',
+            severity: .fail,
+            message: contains('Unhashed'),
+          ),
+          isCheckFinding(
+            ruleId: .hashedAssetCacheHeader,
+            path: 'main.dart.js',
+            severity: .fail,
+            message: contains('Unhashed'),
+          ),
+        ]),
+      );
+    });
+  });
+}

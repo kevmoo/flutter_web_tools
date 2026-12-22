@@ -176,11 +176,12 @@ flutter_web_audit check https://example.web.app
 
 ### `fb-config`
 
-Injects or updates the canonical 5-rule Firebase Hosting `Cache-Control` stack
+Injects or updates the canonical 6-rule Firebase Hosting `Cache-Control` stack
 (`max-age=0, must-revalidate` for root bootloaders, unhashed manifests, and
-`404.html`; `public, max-age=31536000, immutable` for hashed entrypoints and
-`assets/**`), tightens unguarded SPA catch-all rewrites, and configures
-`hosting.predeploy` with `flutter build web --wasm --web-content-hash`:
+`404.html`; `public, max-age=31536000, immutable` for `flutter_build/**`, legacy
+hashed entrypoints, and `assets/**`), tightens unguarded SPA catch-all rewrites,
+and configures `hosting.predeploy` with
+`flutter build web --wasm --web-content-hash`:
 
 ```sh
 flutter_web_audit fb-config --file firebase.json

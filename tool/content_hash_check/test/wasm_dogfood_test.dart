@@ -402,6 +402,148 @@ _flutter.buildConfig = {
         scenarios.whereType<ContentHashFlagToggleScenario>(),
         hasLength(1),
       );
+      for (final String deferredId in const <String>[
+        'S11.layout',
+        'S11.js',
+        'S11.wasm',
+        'S11.baseHref',
+        'S11.staticAssets',
+        'S11.overlay',
+        'S11.atomicSpa',
+        'S11.incremental',
+      ]) {
+        expect(ids, contains(deferredId));
+      }
+    });
+
+    test('Design B (flutter_build/<hash>/) deferred deploy validates across all HeaderPolicy variants', () async {
+      final Directory designBDir = Directory(p.join(tempDir.path, 'design_b'))
+        ..createSync(recursive: true);
+      void writeFile(String rel, String content) {
+        final File f = File(p.join(designBDir.path, rel));
+        f.parent.createSync(recursive: true);
+        f.writeAsStringSync(content);
+      }
+
+      writeFile(
+        'index.html',
+        '<!DOCTYPE html><html><body>Design B</body></html>',
+      );
+      writeFile('flutter_bootstrap.js', '''
+_flutter.buildConfig = {
+  "builds": [
+    {
+      "compileTarget": "dart2wasm",
+      "renderer": "skwasm",
+      "mainWasmPath": "flutter_build/aaaa1111/main.dart.wasm",
+      "jsSupportRuntimePath": "flutter_build/aaaa1111/main.dart.mjs"
+    },
+    {
+      "compileTarget": "dart2js",
+      "renderer": "canvaskit",
+      "mainJsPath": "flutter_build/bbbb2222/main.dart.js"
+    }
+  ],
+  "assetManifest": "AssetManifest.bin.10579154.json",
+  "fontManifest": "FontManifest.e5f60718.json"
+};
+''');
+      writeFile(
+        'flutter_build/aaaa1111/main.dart.wasm',
+        '\x00asm\x01\x00\x00\x00${'w' * 2048}',
+      );
+      writeFile(
+        'flutter_build/aaaa1111/main.dart_module1.wasm',
+        '\x00asm\x01\x00\x00\x00${'d' * 2048}',
+      );
+      writeFile(
+        'flutter_build/aaaa1111/main.dart.mjs',
+        'export const instantiate = () => {}; // ${'m' * 2048}',
+      );
+      writeFile(
+        'flutter_build/bbbb2222/main.dart.js',
+        'console.log("v1"); // ${'j' * 2048}',
+      );
+      writeFile(
+        'flutter_build/bbbb2222/main.dart.js_1.part.js',
+        'console.log("part1"); // ${'p' * 2048}',
+      );
+      writeFile('assets/AssetManifest.bin.10579154.json', '{"assets":[]}');
+      writeFile('assets/FontManifest.e5f60718.json', '[]');
+      writeFile('precache_manifest.json', '''
+{
+  "version": 1,
+  "entries": [
+    {"url": "assets/AssetManifest.bin.10579154.json", "hash": "10579154", "size": 13, "urlHashed": true},
+    {"url": "assets/FontManifest.e5f60718.json", "hash": "e5f60718", "size": 2, "urlHashed": true},
+    {"url": "flutter_build/aaaa1111/main.dart.wasm", "hash": "5f77f974", "size": 2056, "urlHashed": true},
+    {"url": "flutter_build/aaaa1111/main.dart_module1.wasm", "hash": "66778899", "size": 2056, "urlHashed": true},
+    {"url": "flutter_build/aaaa1111/main.dart.mjs", "hash": "db41cfdb", "size": 2085, "urlHashed": true},
+    {"url": "flutter_build/bbbb2222/main.dart.js", "hash": "785ea741", "size": 2069, "urlHashed": true},
+    {"url": "flutter_build/bbbb2222/main.dart.js_1.part.js", "hash": "99aabbcc", "size": 2072, "urlHashed": true}
+  ]
+}
+''');
+
+      final HostingServer host = HostingServer(
+        policy: HeaderPolicy.firebaseRules,
+        spaRewrite: true,
+      );
+      await host.start();
+      try {
+        await host.deployAtomic(designBDir);
+
+        final CheckReport passReport = await UrlChecker(host.baseUri.toString())
+            .analyze();
+        expect(
+          passReport.hasErrors,
+          isFalse,
+          reason: passReport.findings.map((f) => f.toString()).join('\n'),
+        );
+        expect(
+          passReport.hasWarnings,
+          isFalse,
+          reason: passReport.findings.map((f) => f.toString()).join('\n'),
+        );
+        expect(
+          passReport.findings.any(
+            (CheckFinding f) =>
+                f.ruleId == FindingId.spaRewritePoisoning &&
+                f.path == 'flutter_build/00000000/main.dart.wasm' &&
+                f.severity == Severity.ok,
+          ),
+          isTrue,
+        );
+
+        host.policy = HeaderPolicy.spaFallbackTrap;
+        final CheckReport spaFail = await UrlChecker(host.baseUri.toString())
+            .analyze();
+        expect(
+          spaFail.findings.any(
+            (CheckFinding f) =>
+                f.ruleId == FindingId.spaRewritePoisoning &&
+                f.path == 'flutter_build/00000000/main.dart.wasm' &&
+                f.severity == Severity.error,
+          ),
+          isTrue,
+        );
+
+        host.policy = HeaderPolicy.immutable404Trap;
+        final CheckReport negCacheFail = await UrlChecker(
+          host.baseUri.toString(),
+        ).analyze();
+        expect(
+          negCacheFail.findings.any(
+            (CheckFinding f) =>
+                f.ruleId == FindingId.negativeCache404 &&
+                f.path == 'flutter_build/00000000/main.dart.wasm' &&
+                f.severity == Severity.error,
+          ),
+          isTrue,
+        );
+      } finally {
+        await host.stop();
+      }
     });
   });
 }

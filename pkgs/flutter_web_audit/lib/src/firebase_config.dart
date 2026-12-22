@@ -14,6 +14,15 @@ final class FirebaseConfig {
       ],
     },
     <String, Object>{
+      'source': 'flutter_build/**',
+      'headers': <Map<String, String>>[
+        <String, String>{
+          'key': 'Cache-Control',
+          'value': 'public, max-age=31536000, immutable',
+        },
+      ],
+    },
+    <String, Object>{
       'source': '**/main.dart.*.{js,wasm,mjs}',
       'headers': <Map<String, String>>[
         <String, String>{
@@ -63,8 +72,17 @@ final class FirebaseConfig {
     '**/_module*.wasm',
   };
 
+  /// SPA catch-all rewrite glob that excludes Flutter static asset and code
+  /// directories while preserving client routes.
+  ///
+  /// Uses a leading-slash brace expansion with per-segment `!(...)` extglobs
+  /// rather than `!(/assets/**|...)` so it works identically in both
+  /// production Firebase Hosting (`glob.go`) and the local Firebase Hosting
+  /// emulator (`superstatic`'s `glob-slasher` mangles leading `!(/...)` into
+  /// `!/(/...)`, causing it to match every path).
   static const String guardedSpaRewriteSource =
-      '!(/assets/**|/canvaskit/**|/icons/**|/main.dart.*)';
+      '/{,!(assets|canvaskit|flutter_build|icons|main.dart.*),'
+      '!(assets|canvaskit|flutter_build|icons|main.dart.*)/**}';
 
   static void configure({
     required String filePath,
@@ -381,7 +399,9 @@ final class FirebaseConfig {
             '**' ||
             '**/*' ||
             '!/@(assets|canvaskit|icons|main.dart.*)/**' ||
-            '!/@(assets|canvaskit)/**',
+            '!/@(assets|canvaskit)/**' ||
+            '!(/assets/**|/canvaskit/**|/icons/**|/main.dart.*)' ||
+            '!(/assets/**|/canvaskit/**|/flutter_build/**|/icons/**|/main.dart.*)',
         'destination': '/index.html' || 'index.html',
       }) {
         item['source'] = guardedSpaRewriteSource;

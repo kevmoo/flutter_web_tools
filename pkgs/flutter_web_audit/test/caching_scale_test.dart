@@ -1047,6 +1047,50 @@ void main() {
         ]),
       );
     });
+
+    test('grades Design B flutter_build/<hash>/ assets as hashed (optimal when '
+        'immutable, optimizable when max-age=3600)', () async {
+      final optimalReport = await _analyzeSite(
+        hashed: true,
+        designB: true,
+        includePrecacheManifest: true,
+        rootCacheControl: 'max-age=0, must-revalidate',
+        hashedCacheControl: 'public, max-age=31536000, immutable',
+        notFoundCacheControl: 'no-cache',
+      );
+      final optimalGrade = const CachingHeaderGrader().grade(
+        checkReport: optimalReport,
+        usesContentHash: true,
+      );
+      expect(optimalGrade.posture, CachingPosture.optimal);
+      expect(
+        optimalGrade.findings,
+        contains(isAuditFinding(id: .cachingOk, severity: .ok)),
+      );
+
+      final shortTtlReport = await _analyzeSite(
+        hashed: true,
+        designB: true,
+        rootCacheControl: 'max-age=0, must-revalidate',
+        hashedCacheControl: 'public, max-age=3600',
+        notFoundCacheControl: 'no-cache',
+      );
+      final shortTtlGrade = const CachingHeaderGrader().grade(
+        checkReport: shortTtlReport,
+        usesContentHash: true,
+      );
+      expect(shortTtlGrade.posture, CachingPosture.optimizable);
+      expect(
+        shortTtlGrade.findings,
+        contains(
+          isAuditFinding(
+            id: .hashedAssetCacheHeader,
+            severity: .info,
+            title: contains('Optimizable hashed asset Cache-Control'),
+          ),
+        ),
+      );
+    });
   });
 }
 
@@ -1185,6 +1229,7 @@ http.Response _mockSecondaryResponse(
 
 Future<CheckReport> _analyzeSite({
   required bool hashed,
+  bool designB = false,
   required String rootCacheControl,
   required String hashedCacheControl,
   String? notFoundCacheControl,
@@ -1197,9 +1242,21 @@ Future<CheckReport> _analyzeSite({
   Map<String, String> extraHeaders = const <String, String>{},
   Map<String, String> rootExtraHeaders = const <String, String>{},
 }) {
-  final wasmPath = hashed ? 'main.dart.5f77f974.wasm' : 'main.dart.wasm';
-  final mjsPath = hashed ? 'main.dart.db41cfdb.mjs' : 'main.dart.mjs';
-  final jsPath = hashed ? 'main.dart.785ea741.js' : 'main.dart.js';
+  final wasmPath = !hashed
+      ? 'main.dart.wasm'
+      : designB
+      ? 'flutter_build/5f77f974/main.dart.wasm'
+      : 'main.dart.5f77f974.wasm';
+  final mjsPath = !hashed
+      ? 'main.dart.mjs'
+      : designB
+      ? 'flutter_build/5f77f974/main.dart.mjs'
+      : 'main.dart.db41cfdb.mjs';
+  final jsPath = !hashed
+      ? 'main.dart.js'
+      : designB
+      ? 'flutter_build/785ea741/main.dart.js'
+      : 'main.dart.785ea741.js';
   final assetManifest = hashed
       ? 'AssetManifest.bin.10579154.json'
       : 'AssetManifest.bin.json';

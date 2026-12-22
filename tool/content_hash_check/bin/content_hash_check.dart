@@ -8,6 +8,19 @@ ArgParser _buildParser(List<String> defaultSdk) => ArgParser()
   ..addFlag('help', abbr: 'h', negatable: false)
   ..addFlag('list', negatable: false, help: 'List scenarios and exit.')
   ..addMultiOption('sdk', defaultsTo: defaultSdk, help: 'master and/or phase3.')
+  ..addOption(
+    'flutter-bin',
+    defaultsTo: Platform.environment['FLUTTER_BIN'],
+    help:
+        'Explicit path to a Flutter binary (.../bin/flutter) or SDK root '
+        '(overrides --sdk; defaults to FLUTTER_BIN if set).',
+  )
+  ..addMultiOption(
+    'flutter-global-arg',
+    help:
+        'Extra top-level flag passed to `flutter` before `build web` '
+        '(e.g. --flutter-global-arg=--local-web-sdk=wasm_release).',
+  )
   ..addMultiOption(
     'scenario',
     abbr: 's',
@@ -137,9 +150,20 @@ Future<void> main(List<String> argv) async {
 
   final results = <ScenarioResult>[];
   final sdkVersions = <String, String>{};
-  for (final label in args['sdk'] as List<String>) {
+  final String? flutterBin = args['flutter-bin'] as String?;
+  final List<String> globalArgs = args['flutter-global-arg'] as List<String>;
+  final List<FlutterSdk> sdks =
+      (flutterBin != null && flutterBin.trim().isNotEmpty)
+      ? <FlutterSdk>[
+          FlutterSdk.fromPath(flutterBin.trim(), globalArgs: globalArgs),
+        ]
+      : <FlutterSdk>[
+          for (final label in args['sdk'] as List<String>)
+            FlutterSdk.byLabel(label, globalArgs: globalArgs),
+        ];
+  for (final sdk in sdks) {
     await _runSdkScenarios(
-      label: label,
+      sdk: sdk,
       selected: selected,
       builder: builder,
       workDir: workDir,
@@ -160,7 +184,7 @@ Future<void> main(List<String> argv) async {
 }
 
 Future<void> _runSdkScenarios({
-  required String label,
+  required FlutterSdk sdk,
   required List<Scenario> selected,
   required Builder builder,
   required Directory workDir,
@@ -173,13 +197,12 @@ Future<void> _runSdkScenarios({
   required List<ScenarioResult> results,
   required Map<String, String> sdkVersions,
 }) async {
-  final sdk = FlutterSdk.byLabel(label);
   if (!File(sdk.flutterBin).existsSync()) {
-    stderr.writeln('SDK $label not found at ${sdk.root.path}');
+    stderr.writeln('SDK ${sdk.label} not found at ${sdk.root.path}');
     exit(1);
   }
-  sdkVersions[label] = await sdk.version();
-  stdout.writeln('== SDK $label: ${sdkVersions[label]}');
+  sdkVersions[sdk.label] = await sdk.version();
+  stdout.writeln('== SDK ${sdk.label}: ${sdkVersions[sdk.label]}');
   final ctx = ScenarioContext(
     sdk: sdk,
     builder: builder,
