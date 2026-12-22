@@ -368,8 +368,16 @@ class ContentHashFlagToggleScenario extends Scenario {
 
   static bool _isStaleHashedArtifact(String relPath) =>
       !relPath.startsWith('canvaskit/') &&
-      (_hashedSegment.hasMatch(p.posix.basename(relPath)) ||
+      (relPath.startsWith('flutter_build/') ||
+          _hashedSegment.hasMatch(p.posix.basename(relPath)) ||
           (relPath.startsWith('main.dart.') && relPath.endsWith('.map')));
+
+  static final RegExp _hashedWasmPathPattern = RegExp(
+    r'"mainWasmPath"\s*:\s*"(?:flutter_build/[0-9a-f]{8}/main\.dart\.wasm|main\.dart\.[0-9a-f]{8}\.wasm)"',
+  );
+  static final RegExp _hashedJsPathPattern = RegExp(
+    r'"mainJsPath"\s*:\s*"(?:flutter_build/[0-9a-f]{8}/main\.dart\.js|main\.dart\.[0-9a-f]{8}\.js)"',
+  );
 
   static bool _hasExpectedWasmBootstrap(
     String bootstrapBody, {
@@ -378,8 +386,7 @@ class ContentHashFlagToggleScenario extends Scenario {
   }) {
     if (!expectWasm) return true;
     final bool hasWasmPath = hashed
-        ? RegExp(r'"mainWasmPath"\s*:\s*"main\.dart\.[0-9a-f]{8}\.wasm"')
-              .hasMatch(bootstrapBody)
+        ? _hashedWasmPathPattern.hasMatch(bootstrapBody)
         : bootstrapBody.contains('"mainWasmPath":"main.dart.wasm"');
     return hasWasmPath && bootstrapBody.contains('_flutter.supportsDart2Wasm');
   }
@@ -405,7 +412,8 @@ class ContentHashFlagToggleScenario extends Scenario {
             expectWasm: expectWasm,
             hashed: false,
           ) &&
-          !_hashedSegment.hasMatch(bootstrapBody),
+          !_hashedSegment.hasMatch(bootstrapBody) &&
+          !bootstrapBody.contains('flutter_build/'),
     );
 
     final Set<String> files = build.fileHashes().keys.toSet();
@@ -455,8 +463,7 @@ class ContentHashFlagToggleScenario extends Scenario {
 
     step.check(
       'flutter_bootstrap.js contains hashed entrypoint and assetManifest config',
-      RegExp(r'"mainJsPath"\s*:\s*"main\.dart\.[0-9a-f]{8}\.js"')
-              .hasMatch(bootstrapBody) &&
+      _hashedJsPathPattern.hasMatch(bootstrapBody) &&
           _hasExpectedWasmBootstrap(
             bootstrapBody,
             expectWasm: expectWasm,

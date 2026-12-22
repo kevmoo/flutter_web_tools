@@ -121,6 +121,32 @@ class ChromeSession {
     return null;
   }
 
+  /// Triggers on-demand `deferred as` library loading in `main_deferred.dart`
+  /// (`window.__contentHashLoadDeferred(libName)`) and polls
+  /// `window.__contentHashDeferredJson` until that library reports `done: true`.
+  Future<Map<String, Object?>?> triggerDeferredLoad(
+    String libName, {
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
+    await evaluate(
+      'window.__contentHashLoadDeferred && '
+      'window.__contentHashLoadDeferred(${json.encode(libName)})',
+    );
+    final deadline = DateTime.now().add(timeout);
+    while (DateTime.now().isBefore(deadline)) {
+      final raw = await evaluate('window.__contentHashDeferredJson || null');
+      if (raw is String) {
+        final report = json.decode(raw) as Map<String, Object?>;
+        final entry = report[libName];
+        if (entry is Map<String, Object?> && entry['done'] == true) {
+          return entry;
+        }
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    }
+    return null;
+  }
+
   Future<void> setOffline(bool offline) => _cdp.setOffline(offline);
 
   Future<void> clearBrowserCache() => _cdp.clearBrowserCache();

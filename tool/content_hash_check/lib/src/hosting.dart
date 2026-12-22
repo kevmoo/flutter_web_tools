@@ -55,6 +55,9 @@ enum HeaderPolicy {
 final RegExp _hashedEntrypoint = RegExp(
   r'^main\.dart(_module\d+)?\.[a-f0-9]{8}\.(js|wasm|mjs)$',
 );
+final RegExp _flutterBuildHashed = RegExp(
+  r'(?:^|/)flutter_build/[a-f0-9]{8}/.+',
+);
 final RegExp _hashedAsset = RegExp(r'\.[a-f0-9]{8}(\.[A-Za-z0-9]+)?$');
 
 const String _immutableDirective = 'public, max-age=31536000, immutable';
@@ -64,8 +67,10 @@ const String _noCacheDirective = 'max-age=0, must-revalidate, no-cache';
 String? cacheControlFor(HeaderPolicy policy, String relPath) {
   final base = p.posix.basename(relPath);
   final isHashedEntry = _hashedEntrypoint.hasMatch(base);
+  final isHashedBuildDir = _flutterBuildHashed.hasMatch(relPath);
   final isHashedAsset =
-      relPath.startsWith('assets/') && _hashedAsset.hasMatch(base);
+      (relPath.startsWith('assets/') || relPath.contains('/assets/')) &&
+      _hashedAsset.hasMatch(base);
   switch (policy) {
     case HeaderPolicy.heuristic:
       return null;
@@ -75,7 +80,7 @@ String? cacheControlFor(HeaderPolicy policy, String relPath) {
     case HeaderPolicy.immutable404Trap:
       return _firebaseRulesCacheControl(relPath);
     case HeaderPolicy.strict:
-      return (isHashedEntry || isHashedAsset)
+      return (isHashedEntry || isHashedBuildDir || isHashedAsset)
           ? _immutableDirective
           : _noCacheDirective;
     case HeaderPolicy.cacheEverything:
@@ -112,6 +117,9 @@ final RegExp _firebaseMainBundleRule = RegExp(
 
 bool _matchesFirebaseRuleSource(String source, String relPath) {
   if (source == '**') return true;
+  if (source == 'flutter_build/**') {
+    return relPath.startsWith('flutter_build/');
+  }
   if (source == '**/main.dart.*.{js,wasm,mjs}') {
     return _firebaseMainBundleRule.hasMatch(p.posix.basename(relPath));
   }
@@ -477,6 +485,21 @@ class HostingServer {
     await _copyTree(build, liveDir, include: include);
   }
 
+  /// Copies files from [build] under a relative [prefix] directory (e.g.
+  /// `'cdn'`), optionally filtered by [include], to simulate serving static
+  /// assets from `--static-assets-url=/cdn/` while `index.html` lives at `/`.
+  Future<void> deployUnderPrefix(
+    Directory build,
+    String prefix, {
+    bool Function(String relPath)? include,
+  }) async {
+    final String cleanPrefix = prefix.replaceAll(RegExp(r'^/+|/+$'), '');
+    final Directory target = cleanPrefix.isEmpty
+        ? liveDir
+        : Directory(p.join(liveDir.path, cleanPrefix));
+    await _copyTree(build, target, include: include);
+  }
+
   /// Delete live files matching [predicate] (e.g. purge old hashed files).
   void deleteWhere(bool Function(String relPath) predicate) {
     for (final entity
@@ -637,7 +660,7 @@ class HostingServer {
     final shouldSpaFallback =
         spaRewriteAll ||
         policy == HeaderPolicy.naiveImmutableGlobs ||
-        (spaRewrite && !rel.contains('.'));
+        (spaRewrite && !_isExcludedFromGuardedSpaRewrite(rel));
     if (shouldSpaFallback) {
       final index = File(p.join(liveDir.path, 'index.html'));
       return (
@@ -647,6 +670,14 @@ class HostingServer {
     }
     return (resolvedRel: rel, bytes: null);
   }
+
+  static bool _isExcludedFromGuardedSpaRewrite(String rel) =>
+      rel.startsWith('assets/') ||
+      rel.startsWith('canvaskit/') ||
+      rel.startsWith('flutter_build/') ||
+      rel.startsWith('icons/') ||
+      rel.startsWith('main.dart.') ||
+      rel.contains('.');
 
   String _notFoundCacheControl(String? pathCacheControl) {
     if (negativeCacheTtl != Duration.zero) {
@@ -670,6 +701,7 @@ class HostingServer {
       case '.wasm':
         return 'application/wasm';
       case '.json':
+      case '.map':
         return 'application/json';
       case '.png':
         return 'image/png';

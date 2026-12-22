@@ -169,7 +169,7 @@ void main() {
       final sites = root['hosting']! as List<Object?>;
       final app = sites[0]! as Map<String, Object?>;
       final redirect = sites[1]! as Map<String, Object?>;
-      expect(app['headers'], hasLength(5));
+      expect(app['headers'], hasLength(6));
       expect(app['predeploy'], 'dart run tool/build.dart --deploy');
       expect(redirect.containsKey('headers'), isFalse);
       expect(redirect.containsKey('predeploy'), isFalse);
@@ -191,7 +191,7 @@ void main() {
         (sites[0]! as Map<String, Object?>).containsKey('headers'),
         isFalse,
       );
-      expect((sites[1]! as Map<String, Object?>)['headers'], hasLength(5));
+      expect((sites[1]! as Map<String, Object?>)['headers'], hasLength(6));
 
       expect(
         () => FirebaseConfig.applyUpdates(root, site: 'missing'),
@@ -246,7 +246,7 @@ void main() {
       final hosting = root['hosting']! as Map<String, Object?>;
       final headers = (hosting['headers']! as List<Object?>)
           .cast<Map<String, Object?>>();
-      expect(headers, hasLength(6));
+      expect(headers, hasLength(7));
 
       final rootRule = headers.first;
       expect(rootRule['source'], '**');
@@ -272,6 +272,42 @@ void main() {
       expect(legacyKept['headers'], <Map<String, String>>[
         <String, String>{'key': 'X-Custom', 'value': 'keep-me'},
       ]);
+    });
+
+    test('includes flutter_build/** immutable header alongside legacy '
+        'main.dart.* glob and upgrades 3.50.0 guarded SPA rewrite', () {
+      final root = <String, Object?>{
+        'hosting': <String, Object?>{
+          'public': 'build/web',
+          'rewrites': <Object?>[
+            <String, String>{
+              'source': '!(/assets/**|/canvaskit/**|/icons/**|/main.dart.*)',
+              'destination': '/index.html',
+            },
+          ],
+        },
+      };
+
+      FirebaseConfig.applyUpdates(root);
+
+      final hosting = root['hosting']! as Map<String, Object?>;
+      final headers = (hosting['headers']! as List<Object?>)
+          .cast<Map<String, Object?>>();
+      final sources = headers.map((Map<String, Object?> h) => h['source']);
+      expect(
+        sources,
+        containsAllInOrder(<String>[
+          '**',
+          'flutter_build/**',
+          '**/main.dart.*.{js,wasm,mjs}',
+          'assets/**',
+          '404.html',
+        ]),
+      );
+
+      final rewrites = (hosting['rewrites']! as List<Object?>)
+          .cast<Map<String, Object?>>();
+      expect(rewrites.single['source'], FirebaseConfig.guardedSpaRewriteSource);
     });
   });
 }

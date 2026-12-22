@@ -8,15 +8,17 @@ import 'package:path/path.dart' as p;
 
 import 'builder.dart';
 import 'chrome.dart';
+import 'entrypoints.dart';
 import 'hosting.dart';
 import 'scenario.dart';
+import 'scenarios_deferred.dart';
 import 'scenarios_flag_toggle.dart';
 
 /// Build-variant and Phase 3 scenarios (S7–S16).
 List<Scenario> variantScenarios() => <Scenario>[
   VariantUpgradeScenario(
     'S7',
-    'wasm build (main.dart.<hash>.wasm/.mjs)',
+    'wasm build (flutter_build/<hash>/ or main.dart.<hash>.wasm/.mjs)',
     const BuildOptions(version: 'v1', wasm: true),
     const BuildOptions(version: 'v2', wasm: true),
   ),
@@ -35,7 +37,7 @@ List<Scenario> variantScenarios() => <Scenario>[
     expectNoServiceWorker: true,
   ),
   CustomIndexScenario(),
-  DeferredImportScenario(),
+  ...deferredScenarios(),
   PrecacheManifestScenario(),
   IncrementalRebuildScenario(),
   TwoTabScenario(),
@@ -256,76 +258,9 @@ class CustomIndexScenario extends Scenario {
   }
 }
 
-/// S11: deferred imports are documented as unsupported; confirm the tool
-/// refuses loudly rather than shipping unhashed part files.
-class DeferredImportScenario extends Scenario {
-  @override
-  String get id => 'S11';
-  @override
-  String get title => 'deferred import + --web-content-hash';
-  @override
-  String get description =>
-      'Build lib/main_deferred.dart with and without the flag.';
-
-  @override
-  Future<void> run(ScenarioContext ctx, ScenarioResult result) async {
-    final without = await ctx.build(
-      const BuildOptions(
-        version: 'v1',
-        contentHash: false,
-        target: 'lib/main_deferred.dart',
-      ),
-    );
-    final with_ = await ctx.build(
-      const BuildOptions(version: 'v1', target: 'lib/main_deferred.dart'),
-    );
-    result.builds.addAll([without.toJson(), with_.toJson()]);
-
-    final baseline = result.step('without the flag (baseline)');
-    baseline.check('build succeeded', without.succeeded, without.stderr.trim());
-    if (without.succeeded) {
-      final parts = without.outDir
-          .listSync()
-          .whereType<File>()
-          .map((f) => p.basename(f.path))
-          .where((n) => n.contains('.part.js'))
-          .toList();
-      baseline.notes.add('part files: ${parts.join(', ')}');
-    }
-
-    final flagged = result.step('with --web-content-hash');
-    flagged.check(
-      'tool refuses (documented: not supported with deferred imports)',
-      !with_.succeeded,
-      with_.succeeded
-          ? 'built successfully: ${with_.entrypoints().join(', ')}'
-          : 'exit ${with_.exitCode}',
-    );
-    final message = '${with_.stdout}\n${with_.stderr}';
-    flagged.check(
-      'error message names deferred imports',
-      RegExp(r'deferred', caseSensitive: false).hasMatch(message),
-      message
-          .trim()
-          .split('\n')
-          .where((l) => l.contains('deferred'))
-          .take(2)
-          .join(' / '),
-    );
-    if (with_.succeeded) {
-      final parts = with_.outDir
-          .listSync()
-          .whereType<File>()
-          .map((f) => p.basename(f.path))
-          .where((n) => n.contains('.part.js'))
-          .toList();
-      flagged.notes.add('UNHASHED part files shipped: ${parts.join(', ')}');
-    }
-  }
-}
-
 /// S12: Phase 3's `precache_manifest.json` must describe reality (including
-/// `--wasm --source-maps` builds where `sourceMappingURL` is rewritten).
+/// `--wasm --source-maps` builds where `sourceMappingURL` is rewritten or
+/// hosted under `flutter_build/<hash>/`).
 class PrecacheManifestScenario extends Scenario {
   @override
   String get id => 'S12';
@@ -401,11 +336,11 @@ class PrecacheManifestScenario extends Scenario {
         badUrlHashed.take(6).join(' | '),
       );
       step.check(
-        'every compiled JS/MJS entrypoint has a hashed sourceMappingURL that resolves (200 OK)',
+        'every compiled JS/MJS entrypoint has a content-hashed sourceMappingURL that resolves (200 OK)',
         badSourceMaps.isEmpty,
         badSourceMaps.take(6).join(' | '),
       );
-      await _verifyWasmSourceMap(host.baseUri, step);
+      await _verifyWasmSourceMap(host.baseUri, urls, step);
 
       final live = host
           .liveFiles()
@@ -428,16 +363,38 @@ class PrecacheManifestScenario extends Scenario {
     }
   }
 
-  static Future<void> _verifyWasmSourceMap(Uri baseUri, Step step) async {
-    final wasmMapResp = await http.get(baseUri.resolve('main.dart.wasm.map'));
+  static Future<void> _verifyWasmSourceMap(
+    Uri baseUri,
+    List<String> urls,
+    Step step,
+  ) async {
+    final mainWasmUrl = urls.firstWhere(
+      (u) => isMainEntrypoint(u) && u.endsWith('.wasm'),
+      orElse: () => 'main.dart.wasm',
+    );
+    final isDesignB = isFlutterBuildHashedPath(mainWasmUrl);
+    final wasmMapUri = baseUri
+        .resolve(mainWasmUrl)
+        .resolve('main.dart.wasm.map');
+    final wasmMapResp = await http.get(wasmMapUri);
     final validWasmMap =
         wasmMapResp.statusCode == 200 &&
         _isValidSourceMapV3Json(wasmMapResp.body);
     step.check(
       'main.dart.wasm.map resolves (200 OK) with valid Source Map v3 JSON',
       validWasmMap,
-      'status=${wasmMapResp.statusCode}',
+      'url=$wasmMapUri status=${wasmMapResp.statusCode}',
     );
+    if (isDesignB) {
+      final rootWasmMapResp = await http.get(
+        baseUri.resolve('main.dart.wasm.map'),
+      );
+      step.check(
+        'no unhashed root main.dart.wasm.map on Design B build',
+        rootWasmMapResp.statusCode == 404,
+        'status=${rootWasmMapResp.statusCode}',
+      );
+    }
   }
 
   static Future<void> _verifyChromeSourceMaps(
@@ -460,9 +417,10 @@ class PrecacheManifestScenario extends Scenario {
       checkHealthyLoad(chromeStep, chrome, report, expectedVersion: 'v1');
 
       final mainJsUrl = urls.firstWhere(
-        (u) => u.startsWith('main.dart.') && u.endsWith('.js'),
+        (u) => isMainEntrypoint(u, jsOnly: true),
         orElse: () => '',
       );
+      final isDesignB = isFlutterBuildHashedPath(mainJsUrl);
       if (mainJsUrl.isNotEmpty) {
         await chrome.evaluate('''
 new Promise((resolve) => {
@@ -477,11 +435,11 @@ new Promise((resolve) => {
 
       final wasmScript = chrome.parsedScripts
           .where(
-            (s) => s.path.endsWith('.wasm') && s.path.contains('main.dart.'),
+            (s) => s.path.endsWith('.wasm') && s.path.contains('main.dart'),
           )
           .firstOrNull;
       chromeStep.check(
-        'Chrome Debugger.scriptParsed reports sourceMapURL for main.dart.<hash>.wasm',
+        'Chrome Debugger.scriptParsed reports sourceMapURL for main.dart.wasm',
         wasmScript?.sourceMapUrl == 'main.dart.wasm.map',
         'wasmScript=${wasmScript?.toJson()}',
       );
@@ -501,21 +459,24 @@ new Promise((resolve) => {
       }
 
       final jsScript = chrome.parsedScripts
-          .where((s) => s.path.endsWith('.js') && s.path.contains('main.dart.'))
+          .where((s) => s.path.endsWith('.js') && s.path.contains('main.dart'))
           .firstOrNull;
       final jsMapUrl = jsScript?.sourceMapUrl ?? '';
+      final resolvedJsMap = (jsScript != null && jsMapUrl.isNotEmpty)
+          ? Uri.parse(jsScript.url).resolve(jsMapUrl).toString()
+          : '';
       chromeStep.check(
-        'Chrome Debugger.scriptParsed reports hashed sourceMapURL for main.dart.<hash>.js',
-        jsMapUrl.isNotEmpty && _hashedFilenameRegex.hasMatch(jsMapUrl),
-        'jsScript=${jsScript?.toJson()}',
+        'Chrome Debugger.scriptParsed reports content-hashed sourceMapURL for main.dart.js',
+        jsMapUrl.isNotEmpty &&
+            (isDesignB
+                ? resolvedJsMap.contains('/flutter_build/')
+                : _hashedFilenameRegex.hasMatch(jsMapUrl)),
+        'jsScript=${jsScript?.toJson()} resolved=$resolvedJsMap',
       );
-      if (jsScript != null && jsMapUrl.isNotEmpty) {
-        final resolvedJsMap = Uri.parse(jsScript.url)
-            .resolve(jsMapUrl)
-            .toString();
+      if (resolvedJsMap.isNotEmpty) {
         final jsMapOk = await _chromeFetchSourceMapV3(chrome, resolvedJsMap);
         chromeStep.check(
-          'Chrome fetches and parses main.dart.<hash>.js.map (200 OK, Source Map v3)',
+          'Chrome fetches and parses JS source map (200 OK, Source Map v3)',
           jsMapOk,
           resolvedJsMap,
         );
@@ -603,6 +564,9 @@ fetch(${json.encode(mapUrl)}).then(async (r) => {
     String hash,
     Object? urlHashed,
   ) {
+    if (isFlutterBuildHashedPath(url)) {
+      return urlHashed == true;
+    }
     final actuallyHashed = base.contains('.$hash.') || base.endsWith('.$hash');
     final shouldBeHashed =
         _hashedFilenameRegex.hasMatch(base) ||
@@ -632,7 +596,8 @@ fetch(${json.encode(mapUrl)}).then(async (r) => {
       return;
     }
     final mapUrl = mapMatch.group(1)!;
-    if (!_hashedFilenameRegex.hasMatch(mapUrl)) {
+    if (!isFlutterBuildHashedPath(url) &&
+        !_hashedFilenameRegex.hasMatch(mapUrl)) {
       badSourceMaps.add('$url -> $mapUrl (unhashed map URL)');
       return;
     }

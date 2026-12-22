@@ -18,6 +18,20 @@ void main() {
       expect(
         cacheControlFor(
           HeaderPolicy.strict,
+          'flutter_build/ff283653/main.dart_module1.wasm',
+        ),
+        contains('immutable'),
+      );
+      expect(
+        cacheControlFor(
+          HeaderPolicy.strict,
+          'cdn/flutter_build/ff283653/main.dart.js_1.part.js',
+        ),
+        contains('immutable'),
+      );
+      expect(
+        cacheControlFor(
+          HeaderPolicy.strict,
           'assets/assets/images/logo.342887cc.png',
         ),
         contains('immutable'),
@@ -36,9 +50,23 @@ void main() {
       );
     });
 
-    test('firebaseRules mirrors fb-config 5-rule stack: roots/manifests revalidate, assets/** immutable', () {
+    test('firebaseRules mirrors fb-config 6-rule stack: roots/manifests revalidate, flutter_build/** and assets/** immutable', () {
       expect(
         cacheControlFor(HeaderPolicy.firebaseRules, 'main.dart.ff283653.js'),
+        contains('immutable'),
+      );
+      expect(
+        cacheControlFor(
+          HeaderPolicy.firebaseRules,
+          'flutter_build/ff283653/main.dart.js_1.part.js',
+        ),
+        contains('immutable'),
+      );
+      expect(
+        cacheControlFor(
+          HeaderPolicy.firebaseRules,
+          'flutter_build/aabbccdd/main.dart_module1.wasm',
+        ),
         contains('immutable'),
       );
       expect(
@@ -105,5 +133,38 @@ void main() {
         }
       },
     );
+
+    test('guarded spaRewrite rewrites client routes but returns 404 for missing flutter_build/ paths', () async {
+      final host = HostingServer(
+        policy: HeaderPolicy.firebaseRules,
+        spaRewrite: true,
+      );
+      await host.start();
+      try {
+        host.liveDir.createSync(recursive: true);
+        File.fromUri(host.liveDir.uri.resolve('index.html'))
+            .writeAsStringSync('<!DOCTYPE html><html></html>');
+
+        final route = await http.get(host.baseUri.resolve('dashboard/details'));
+        expect(route.statusCode, 200);
+        expect(route.headers['content-type'], contains('text/html'));
+
+        final missingBuildWasm = await http.get(
+          host.baseUri.resolve('flutter_build/00000000/main.dart_module1.wasm'),
+        );
+        expect(missingBuildWasm.statusCode, 404);
+        expect(
+          missingBuildWasm.headers['cache-control'],
+          'max-age=0, must-revalidate',
+        );
+
+        final missingDotlessBuild = await http.get(
+          host.baseUri.resolve('flutter_build/00000000/chunk'),
+        );
+        expect(missingDotlessBuild.statusCode, 404);
+      } finally {
+        await host.stop();
+      }
+    });
   });
 }

@@ -525,7 +525,7 @@ class CdnStaleIndexScenario extends Scenario {
       );
       step.notes.add(requestSources(chrome));
       step.notes.add(
-        'live files: ${host.liveFiles().where((f) => f.startsWith('main.dart')).join(', ')}',
+        'live files: ${host.liveFiles().where((f) => f.startsWith('main.dart') || f.startsWith('flutter_build/')).join(', ')}',
       );
       await chrome.close();
     } finally {

@@ -75,7 +75,6 @@ final class const CachingHeaderGrader({final bool strictContentHash = false}) {
     .wasmMimeType,
     .javascriptMimeType,
   };
-  static final RegExp _hashedPattern = RegExp(r'\.[0-9a-f]{8,64}\.');
 
   /// Grades [checkReport] findings onto the 4-level caching posture scale,
   /// reconciling Brotli-only [compressedPaths] and collapsing host-locked
@@ -979,7 +978,7 @@ final class const CachingHeaderGrader({final bool strictContentHash = false}) {
   static bool _isHashedCacheRule(CheckFinding finding) =>
       finding.ruleId == .hashedManifestCacheHeader ||
       (finding.ruleId == .hashedAssetCacheHeader &&
-          _hashedPattern.hasMatch(stripQueryAndFragment(finding.path)));
+          isContentHashedPath(finding.path));
 
   static int? _worstMutableTtl(CacheDirectives cc, CacheDirectives? cdnCc) {
     int? worst;
