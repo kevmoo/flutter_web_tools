@@ -71,6 +71,7 @@ enum const FindingId(final String code, final FindingCategory category) {
   largeMainWasmPayload('SZ-01', .size),
   uncompressedSelfHostedEngine('SZ-02', .size),
   unusedLocalCanvasKit('SZ-03', .size),
+  largeMainJsPayload('SZ-04', .size),
   invalidWasmBinary('WI-00', .wasm),
   unstrippedWasmNameSection('WI-01', .wasm),
   missingJsStringBuiltins('WI-02', .wasm),
@@ -82,6 +83,7 @@ enum const FindingId(final String code, final FindingCategory category) {
   largeAppWasmStrings('WI-08', .wasm),
   engineWasmUnicodeTables('WI-09', .wasm),
   heavyEagerFontManifest('FN-01', .fonts),
+  uncompressedFonts('FN-02', .fonts),
   publicSourceMaps('SM-01', .sourcemaps),
 
   // Tier 1 live Chrome CDP probe findings (`CdpProbe`).
@@ -261,7 +263,8 @@ final class const FontAuditSummary({
   };
 }
 
-/// Result of verifying a `sourceMappingURL` target via `HEAD`.
+/// Result of verifying a `sourceMappingURL` target via `HEAD` (with `GET`
+/// fallback when `HEAD` returns `405` or `501`).
 final class const SourceMapProbe({
   required final String artifactPath,
   required final String sourceMappingUrl,
