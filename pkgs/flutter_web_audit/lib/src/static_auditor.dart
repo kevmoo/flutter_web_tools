@@ -755,8 +755,7 @@ final class StaticAuditor {
         return null;
       }
       final wire = await _fetcher.measureWireBytes(uri);
-      if (headFallback &&
-          !_isReachableNonHtml(wire.statusCode, wire.contentType)) {
+      if (!_isReachableNonHtml(wire.statusCode, wire.contentType)) {
         return null;
       }
       return _buildRuntimeSizeEntry(

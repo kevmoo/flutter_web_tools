@@ -1243,6 +1243,67 @@ _flutter.buildConfig = {
       },
     );
 
+    test('rejects HTML or error GET responses for self-hosted canvaskit even '
+        'after HEAD 200 without Content-Type', () async {
+      const localBootstrap = '''
+_flutter.buildConfig = {
+  "engineRevision": "abc123",
+  "useLocalCanvasKit": true,
+  "builds": [
+    {
+      "compileTarget": "dart2wasm",
+      "renderer": "skwasm",
+      "mainWasmPath": "main.dart.wasm",
+      "jsSupportRuntimePath": "main.dart.mjs"
+    }
+  ]
+};
+''';
+      server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0)
+        ..listen((HttpRequest req) async {
+          final path = req.uri.path;
+          if (path == '/canvaskit/skwasm.wasm' ||
+              path == '/canvaskit/canvaskit.wasm') {
+            if (req.method == 'HEAD') {
+              req.response.statusCode = 200;
+            } else if (path == '/canvaskit/skwasm.wasm') {
+              req.response.headers.set('content-type', 'text/html');
+              req.response.write('<html>${'x' * 2048}</html>');
+            } else {
+              req.response.statusCode = 404;
+            }
+            await req.response.close();
+            return;
+          }
+          if (req.method == 'HEAD') {
+            req.response.statusCode = 404;
+            await req.response.close();
+            return;
+          }
+          _writeHeadFallbackFixture(
+            req,
+            bootstrapJs: localBootstrap,
+            wasmBytes: _buildSyntheticWasm(includeJsStringImport: true),
+            jsBody: 'console.log("ok");\n',
+            mapResponses: const <String, _FallbackMapResponse>{},
+          );
+          await req.response.close();
+        });
+
+      final auditor = StaticAuditor(allowPrivateIps: true);
+      addTearDown(auditor.close);
+
+      final report = await auditor.audit('http://127.0.0.1:${server.port}/');
+      expect(
+        report.findings,
+        isNot(contains(isAuditFinding(id: .uncompressedSelfHostedEngine))),
+      );
+      expect(
+        report.payloadSizes.where((e) => e.kind == 'engine_wasm'),
+        isEmpty,
+      );
+    });
+
     test('probes > 12 fonts and flags FN-02 only for uncompressed non-WOFF2 '
         'fonts exceeding 1 KiB', () async {
       final fontAssets = <String>[
