@@ -214,6 +214,16 @@ final class RetainerNode {
     return '$shortPkg:$label';
   }
 
+  /// Returns `true` when any identifier field on this node (`key`,
+  /// `libraryUri`, `className`, `memberName`, or `qualifiedLabel`, which
+  /// subsumes `displayLabel`) contains the pre-lowercased [needle].
+  bool matchesLowercase(String needle) =>
+      key.toLowerCase().contains(needle) ||
+      (libraryUri?.toLowerCase().contains(needle) ?? false) ||
+      (className?.toLowerCase().contains(needle) ?? false) ||
+      (memberName?.toLowerCase().contains(needle) ?? false) ||
+      qualifiedLabel.toLowerCase().contains(needle);
+
   /// Returns a copy of this node with updated byte weights.
   RetainerNode copyWithWeights({int? totalBytes, int? unhitBytes}) =>
       RetainerNode(
@@ -499,10 +509,10 @@ final class RetainerGraph {
       nodes: nodeList,
       edges: edgeList,
       rootIds: rootIds,
-      outOffsets: outOffsets,
-      outEdgeIds: outEdgeIds,
-      inOffsets: inOffsets,
-      inEdgeIds: inEdgeIds,
+      outOffsets: outOffsets.asUnmodifiableView(),
+      outEdgeIds: outEdgeIds.asUnmodifiableView(),
+      inOffsets: inOffsets.asUnmodifiableView(),
+      inEdgeIds: inEdgeIds.asUnmodifiableView(),
     );
   }
 
@@ -569,6 +579,10 @@ final class RetainerGraph {
     Map<int, ({int totalBytes, int unhitBytes})> weights, {
     bool resetMissing = false,
   }) {
+    for (final MapEntry(:key, :value) in weights.entries) {
+      RangeError.checkValueInInterval(key, 0, nodes.length - 1, 'weights');
+      _validateWeights(value.totalBytes, value.unhitBytes);
+    }
     final updated = List<RetainerNode>.generate(nodes.length, (id) {
       final node = nodes[id];
       final entry = weights[id];
@@ -596,7 +610,7 @@ final class RetainerGraph {
   }
 
   /// Finds all node IDs matching [pattern] (case-insensitive substring over
-  /// `key`, `libraryUri`, `className`, `memberName`, and `displayLabel`).
+  /// `key`, `libraryUri`, `className`, `memberName`, and `qualifiedLabel`).
   ///
   /// Defaults to matching `member` and `classAlloc` nodes unless [kinds] is
   /// provided.
@@ -612,7 +626,7 @@ final class RetainerGraph {
     final matched = <int>{};
     for (final node in nodes) {
       if (!kinds.contains(node.kind)) continue;
-      if (_nodeMatches(node, needle)) matched.add(node.id);
+      if (node.matchesLowercase(needle)) matched.add(node.id);
     }
     return matched;
   }
@@ -673,6 +687,7 @@ final class RetainerGraphBuilder {
     int totalBytes = 0,
     int unhitBytes = 0,
   }) {
+    _validateWeights(totalBytes, unhitBytes);
     final existingId = _keyToId[key];
     if (existingId != null) {
       _mergeNodeMetadata(
@@ -751,6 +766,9 @@ final class RetainerGraphBuilder {
     required int targetMemberId,
     String? key,
   }) {
+    RangeError.checkValidIndex(classAllocId, _nodes, 'classAllocId');
+    RangeError.checkValidIndex(selectorId, _nodes, 'selectorId');
+    RangeError.checkValidIndex(targetMemberId, _nodes, 'targetMemberId');
     final gateKey =
         key ?? 'and::alloc#$classAllocId&sel#$selectorId->#$targetMemberId';
     final gateId = addNode(kind: RetainerNodeKind.andGate, key: gateKey);
@@ -805,8 +823,9 @@ final class RetainerGraphBuilder {
     final nextLib = cur.libraryUri ?? libraryUri;
     final nextCls = cur.className ?? className;
     final nextMem = cur.memberName ?? memberName;
-    final nextTotal = cur.totalBytes == 0 ? totalBytes : cur.totalBytes;
-    final nextUnhit = cur.unhitBytes == 0 ? unhitBytes : cur.unhitBytes;
+    final keepExistingWeights = cur.totalBytes != 0 || cur.unhitBytes != 0;
+    final nextTotal = keepExistingWeights ? cur.totalBytes : totalBytes;
+    final nextUnhit = keepExistingWeights ? cur.unhitBytes : unhitBytes;
     if (nextLib == cur.libraryUri &&
         nextCls == cur.className &&
         nextMem == cur.memberName &&
@@ -833,13 +852,17 @@ String _formatMemberLabel(String? className, String? memberName, String key) {
   return '$className.$memberName';
 }
 
-bool _nodeMatches(RetainerNode node, String needle) =>
-    node.key.toLowerCase().contains(needle) ||
-    (node.libraryUri?.toLowerCase().contains(needle) ?? false) ||
-    (node.className?.toLowerCase().contains(needle) ?? false) ||
-    (node.memberName?.toLowerCase().contains(needle) ?? false) ||
-    node.displayLabel.toLowerCase().contains(needle) ||
-    node.qualifiedLabel.toLowerCase().contains(needle);
+void _validateWeights(int totalBytes, int unhitBytes) {
+  RangeError.checkNotNegative(totalBytes, 'totalBytes');
+  RangeError.checkNotNegative(unhitBytes, 'unhitBytes');
+  if (unhitBytes > totalBytes) {
+    throw ArgumentError.value(
+      unhitBytes,
+      'unhitBytes',
+      'Cannot exceed totalBytes ($totalBytes).',
+    );
+  }
+}
 
 Map<String, int> _indexNodes(List<RetainerNode> nodes) {
   final keyToId = <String, int>{};
@@ -852,6 +875,7 @@ Map<String, int> _indexNodes(List<RetainerNode> nodes) {
         'Node IDs must be contiguous (expected $i).',
       );
     }
+    _validateWeights(node.totalBytes, node.unhitBytes);
     if (keyToId.containsKey(node.key)) {
       throw ArgumentError.value(
         node.key,
@@ -888,8 +912,8 @@ _buildCsrAdjacency(int nodeCount, List<RetainerEdge> edges) {
     inCounts[edge.to]++;
   }
 
-  final outOffsets = _prefixSums(outCounts);
-  final inOffsets = _prefixSums(inCounts);
+  final outOffsets = computePrefixSums(outCounts);
+  final inOffsets = computePrefixSums(inCounts);
   final outEdgeIds = Int32List(edges.length);
   final inEdgeIds = Int32List(edges.length);
   final outCursor = Int32List.fromList(outOffsets);
@@ -903,7 +927,8 @@ _buildCsrAdjacency(int nodeCount, List<RetainerEdge> edges) {
   return (outOffsets, outEdgeIds, inOffsets, inEdgeIds);
 }
 
-Int32List _prefixSums(Int32List counts) {
+/// Computes CSR prefix-sum offsets of length `counts.length + 1`.
+Int32List computePrefixSums(Int32List counts) {
   final offsets = Int32List(counts.length + 1);
   var sum = 0;
   for (var i = 0; i < counts.length; i++) {

@@ -30,6 +30,7 @@ import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
+import 'package:wasm_walk/src/kernel_retainer_parser.dart' show programRootKey;
 import 'package:wasm_walk/wasm_walk.dart';
 
 /// Post-TFA Kernel text dump fixture modelling:
@@ -532,7 +533,6 @@ void main() {
       expect(result.graph.nodes[exactId].unhitBytes, 0);
       expect(result.graph.nodes[ctorId].totalBytes, 350);
       expect(result.graph.nodes[ctorId].unhitBytes, 350);
-      expect(result.matchedFunctionCountsByNode[ctorId], 2);
       expect(result.graph.nodes[setterId].unhitBytes, 70);
       expect(result.graph.nodes[painterId].unhitBytes, 270);
       expect(result.graph.nodes[futureId].unhitBytes, 120);
@@ -1747,5 +1747,157 @@ library dart.core from "dart:core" as core {
         );
       },
     );
+
+    test('blocks cross-package and SDK-to-package false-positive attribution, '
+        'normalizes Windows backslash file URIs, and handles --top 0 & '
+        'zero-edge CLI edge cases', () async {
+      // 1. Cross-package & SDK-to-package non-misattribution + Windows URI.
+      final builder = RetainerGraphBuilder();
+      final rootId = builder.addNode(
+        kind: RetainerNodeKind.root,
+        key: programRootKey,
+      );
+      final barId = builder.addNode(
+        kind: RetainerNodeKind.member,
+        key: 'package:bar/src/shared.dart::Helper.run',
+        libraryUri: 'package:bar/src/shared.dart',
+        className: 'Helper',
+        memberName: 'run',
+      );
+      final winId = builder.addNode(
+        kind: RetainerNodeKind.member,
+        key: 'package:win_pkg/src/widget.dart::WinWidget.build',
+        libraryUri: 'package:win_pkg/src/widget.dart',
+        className: 'WinWidget',
+        memberName: 'build',
+      );
+      builder
+        ..addEdge(from: rootId, to: barId, kind: RetainerEdgeKind.entryPoint)
+        ..addEdge(from: rootId, to: winId, kind: RetainerEdgeKind.entryPoint);
+
+      const crossManifest = ProbeManifest(
+        moduleName: 'cross_pkg.wasm',
+        coverageExportName: '__cov',
+        coverageMemoryIndex: 0,
+        coveragePages: 1,
+        originalWasmBytes: 1000,
+        instrumentedWasmBytes: 1200,
+        uninstrumentedCodeBytes: 600,
+        probes: [
+          // Explicit `package:foo` with identical relPath & symbol as `bar`:
+          // MUST stay unmatched (never leak into `package:bar`).
+          ProbeRecord(
+            id: 0,
+            wasmFunctionIndex: 1,
+            definedFunctionOrdinal: 0,
+            parentFunctionProbeId: 0,
+            kind: ProbeKind.functionEntry,
+            symbolName: 'Helper.run',
+            fileUri: 'package:foo/src/shared.dart',
+            uninstrumentedBytes: 150,
+          ),
+          // Explicit SDK URI with identical symbol as `package:bar`:
+          // MUST stay unmatched (never leak into `package:bar`).
+          ProbeRecord(
+            id: 1,
+            wasmFunctionIndex: 2,
+            definedFunctionOrdinal: 1,
+            parentFunctionProbeId: 1,
+            kind: ProbeKind.functionEntry,
+            symbolName: 'Helper.run',
+            fileUri: 'org-dartlang-sdk:///dart-sdk/lib/core/helper.dart',
+            uninstrumentedBytes: 120,
+          ),
+          // Explicit `dart:` URI with identical symbol: MUST stay unmatched.
+          ProbeRecord(
+            id: 2,
+            wasmFunctionIndex: 3,
+            definedFunctionOrdinal: 2,
+            parentFunctionProbeId: 2,
+            kind: ProbeKind.functionEntry,
+            symbolName: 'Helper.run',
+            fileUri: 'dart:core',
+            uninstrumentedBytes: 130,
+          ),
+          // Windows backslash file:// URI MUST normalize to `package:win_pkg`.
+          ProbeRecord(
+            id: 3,
+            wasmFunctionIndex: 4,
+            definedFunctionOrdinal: 3,
+            parentFunctionProbeId: 3,
+            kind: ProbeKind.functionEntry,
+            symbolName: 'WinWidget.build',
+            fileUri:
+                r'file:///C:\Users\dev\.pub-cache\hosted\pub.dev\win_pkg-1.2.0\lib\src\widget.dart',
+            uninstrumentedBytes: 200,
+          ),
+        ],
+      );
+
+      final joined = joinProbeManifestWithRetainerGraph(
+        builder.build(),
+        crossManifest,
+      );
+      expect(joined.stats.matchedFunctions, 1);
+      expect(joined.stats.unmatchedFunctions, 3);
+      expect(joined.graph.nodes[barId].totalBytes, 0);
+      expect(joined.graph.nodes[winId].totalBytes, 200);
+
+      // 2. CLI `--top 0` in `--target` mode returns empty cutSets/witnesses.
+      final out = StringBuffer();
+      final err = StringBuffer();
+      expect(
+        await runWasmWalkCli(
+          [
+            'retainers',
+            '--kernel',
+            kernelPath,
+            '--target',
+            'package:mcu',
+            '--top',
+            '0',
+            '--json',
+          ],
+          out: out,
+          err: err,
+        ),
+        0,
+        reason: err.toString(),
+      );
+      final top0 = jsonDecode(out.toString()) as Map<String, Object?>;
+      final top0Search = top0['search']! as Map<String, Object?>;
+      expect(top0Search['cutSets']! as List<Object?>, isEmpty);
+      expect(top0Search['alreadyUnreachable'], isFalse);
+      expect(top0['witnesses']! as List<Object?>, isEmpty);
+
+      // 3. Absent target text output skips redundant 'already unreachable'.
+      out.clear();
+      expect(
+        await runWasmWalkCli(
+          ['retainers', '--kernel', kernelPath, '--target', 'package:absent'],
+          out: out,
+          err: err,
+        ),
+        0,
+        reason: err.toString(),
+      );
+      expect(out.toString(), contains('No matching nodes found'));
+      expect(out.toString(), isNot(contains('already unreachable')));
+
+      // 4. Zero-edge graph reports clean message on numeric `--cut 0`.
+      final emptyKernelPath = p.join(tempDir.path, 'empty.txt');
+      File(emptyKernelPath).writeAsStringSync('');
+      err.clear();
+      expect(
+        await runWasmWalkCli(
+          ['retainers', '--kernel', emptyKernelPath, '--cut', '0'],
+          out: out,
+          err: err,
+        ),
+        64,
+      );
+      expect(err.toString(), contains('Graph has no edges'));
+      expect(err.toString(), isNot(contains('0..-1')));
+    });
   });
 }

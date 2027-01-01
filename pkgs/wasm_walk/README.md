@@ -27,13 +27,12 @@ dispatch tables, and branches alive.
    `package:vm_snapshot_analysis` treemap JSON files (`total_wasm.json`,
    `hit_wasm.json`, `unhit_wasm.json`) directly loadable in Dart DevTools' App
    Size Analysis and Diff tabs.
-4. **Post-TFA Retainer & Minimal Cut-Set Analysis (`wasm_walk retainers`)**:
-   Parses `dart2wasm` post-TFA Kernel dumps (`--dump-kernel-after-tfa`) into an
-   AND-OR retainer graph (`Alloc(C) AND Selector(.foo) -> C.foo`), joins
-   `probe_manifest.json` and `__cov` hit bitmaps with transparent `JoinStats`,
-   ranks `k = 1` single-cut blockers, searches bounded `k <= max-k` minimal
-   cut-sets with retention witness chains, and runs exact counterfactual `--cut`
-   simulations.
+4. **Post-TFA Retainer & Minimal Cut-Set Analysis**: Run `wasm_walk retainers`
+   to parse `dart2wasm` post-TFA Kernel dumps (`--dump-kernel-after-tfa`) into
+   an AND-OR retainer graph (`Alloc(C) AND Selector(.foo) -> C.foo`) and join
+   `probe_manifest.json` coverage with transparent `JoinStats`. It ranks `k = 1`
+   single-cut blockers, searches bounded minimal cut-sets with witness chains,
+   and runs exact counterfactual `--cut` simulations.
 
 ## Install
 

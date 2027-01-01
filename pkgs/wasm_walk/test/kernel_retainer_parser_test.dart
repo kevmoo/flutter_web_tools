@@ -889,5 +889,287 @@ library dart.core from "dart:core" as core {
         isFalse,
       );
     });
+
+    test('single-line TargetPlatform comparison with net <= 0 braces does not '
+        'lock platformBranch onto subsequent statements', () {
+      const dump = '''
+main = main::main;
+library from "package:app/main.dart" as main {
+  static method _insidePlatform() → void {}
+  static method _afterPlatform() → void {}
+  static method _stringLiteralLine() → void {}
+
+  static method build(final pla::TargetPlatform platform) → void {
+    {
+      final core::int x = 1;
+    } =>#C1 in let final core::bool #t1 = platform{pla::TargetPlatform} == #C1 in main::_insidePlatform();
+    main::_afterPlatform();
+    final core::String s = "TargetPlatform == foo /* { */";
+    main::_stringLiteralLine();
+  }
+
+  static method main() → void {
+    main::build(#C1);
+  }
+}
+library from "package:flutter/src/foundation/platform.dart" as pla {
+  class TargetPlatform extends core::Object {}
+}
+library dart.core from "dart:core" as core {
+  class Object {
+    const constructor •() → core::Object;
+  }
+  class bool extends core::Object {}
+  class int extends core::Object {}
+  class String extends core::Object {}
+}
+constants  {
+  #C1 = pla::TargetPlatform {}
+}
+''';
+
+      final graph = parseKernelRetainerDump(dump).graph;
+      final buildId = graph.nodeIdByKey('package:app/main.dart::build')!;
+      final insideId = graph.nodeIdByKey(
+        'package:app/main.dart::_insidePlatform',
+      )!;
+      final afterId = graph.nodeIdByKey(
+        'package:app/main.dart::_afterPlatform',
+      )!;
+      final stringId = graph.nodeIdByKey(
+        'package:app/main.dart::_stringLiteralLine',
+      )!;
+
+      final edgesByTarget = {
+        for (final e in graph.outgoingEdges(buildId)) e.to: e.kind,
+      };
+      expect(edgesByTarget[insideId], RetainerEdgeKind.platformBranch);
+      expect(edgesByTarget[afterId], RetainerEdgeKind.directCall);
+      expect(edgesByTarget[stringId], RetainerEdgeKind.directCall);
+    });
+
+    test('static and factory callers do not bypass Alloc(C) AND-gates on '
+        'same-class devirtualized instance calls', () {
+      const dump = '''
+main = main::main;
+library from "package:app/main.dart" as main {
+  class NeverAllocated extends core::Object {
+    [@vm.procedure-attributes.metadata=methodOrSetterCalledDynamically:false,getterCalledDynamically:false,hasThisUses:false,methodOrSetterSelectorId:95]
+    method work() → void {
+      main::_workBody();
+    }
+
+    static method inspectStatic(final main::NeverAllocated? x) → void {
+      [@vm.direct-call.metadata=library package:app/main.dart::NeverAllocated.work] x!.{main::NeverAllocated::work}(){() → void};
+    }
+
+    static factory inspectFactory(final main::NeverAllocated? x) → main::NeverAllocated? {
+      [@vm.direct-call.metadata=library package:app/main.dart::NeverAllocated.work] x!.{main::NeverAllocated::work}(){() → void};
+      return null;
+    }
+  }
+
+  static method _workBody() → void {}
+
+  static method main() → void {
+    main::NeverAllocated::inspectStatic(null);
+    main::NeverAllocated::inspectFactory(null);
+  }
+}
+library dart.core from "dart:core" as core {
+  class Object {
+    const constructor •() → core::Object;
+  }
+}
+''';
+
+      final graph = parseKernelRetainerDump(dump).graph;
+      final reach = RetainerSolver(graph).computeReachable();
+
+      // Neither inspectStatic nor inspectFactory allocates NeverAllocated, so
+      // NeverAllocated.work must remain gated behind Alloc(NeverAllocated).
+      expect(
+        reach.isReachable(
+          graph.nodeIdByKey('package:app/main.dart::NeverAllocated.work')!,
+        ),
+        isFalse,
+      );
+      expect(
+        reach.isReachable(
+          graph.nodeIdByKey('package:app/main.dart::_workBody')!,
+        ),
+        isFalse,
+      );
+    });
+
+    test('shared table selectors omit libraryUri and compute isCrossPackage '
+        'from caller and interface target', () {
+      const dump = '''
+main = a::main;
+library from "package:pkg_a/a.dart" as a {
+  abstract class IfaceA extends core::Object {
+    [@vm.procedure-attributes.metadata=methodOrSetterCalledDynamically:false,getterCalledDynamically:false,hasThisUses:false,methodOrSetterSelectorId:100]
+    abstract method run() → void;
+  }
+  class ImplA extends a::IfaceA {
+    synthetic constructor •() → a::ImplA
+      : super core::Object::•()
+      ;
+    [@vm.procedure-attributes.metadata=methodOrSetterCalledDynamically:false,getterCalledDynamically:false,hasThisUses:false,methodOrSetterSelectorId:100]
+    method run() → void {}
+  }
+  static method callSamePkg(final a::IfaceA x) → void {
+    x.{a::IfaceA::run}(){() → void};
+  }
+  static method callCrossPkg(final b::IfaceB y) → void {
+    y.{b::IfaceB::run}(){() → void};
+  }
+  static method main() → void {
+    a::callSamePkg(new a::ImplA::•());
+    a::callCrossPkg(new b::ImplB::•());
+  }
+}
+library from "package:pkg_b/b.dart" as b {
+  abstract class IfaceB extends core::Object {
+    [@vm.procedure-attributes.metadata=methodOrSetterCalledDynamically:false,getterCalledDynamically:false,hasThisUses:false,methodOrSetterSelectorId:100]
+    abstract method run() → void;
+  }
+  class ImplB extends b::IfaceB {
+    synthetic constructor •() → b::ImplB
+      : super core::Object::•()
+      ;
+    [@vm.procedure-attributes.metadata=methodOrSetterCalledDynamically:false,getterCalledDynamically:false,hasThisUses:false,methodOrSetterSelectorId:100]
+    method run() → void {}
+  }
+}
+library dart.core from "dart:core" as core {
+  class Object {
+    const constructor •() → core::Object;
+  }
+}
+''';
+
+      final graph = parseKernelRetainerDump(dump).graph;
+      final selNode = graph.nodeByKey('sel::method::100')!;
+      expect(selNode.libraryUri, isNull);
+
+      final sameId = graph.nodeIdByKey('package:pkg_a/a.dart::callSamePkg')!;
+      final crossId = graph.nodeIdByKey('package:pkg_a/a.dart::callCrossPkg')!;
+      final sameEdge = graph
+          .outgoingEdges(sameId)
+          .singleWhere((e) => e.to == selNode.id);
+      final crossEdge = graph
+          .outgoingEdges(crossId)
+          .singleWhere((e) => e.to == selNode.id);
+
+      expect(sameEdge.isCrossPackage, isFalse);
+      expect(crossEdge.isCrossPackage, isTrue);
+    });
+
+    test('handles truncated [@ metadata and single-quoted brackets without '
+        'throwing RangeError', () {
+      const dump = '''
+main = main::main;
+library from "package:app/main.dart" as main {
+  static method _afterQuote() → void {}
+
+  static method main() → void {
+    [@
+    [@vm.direct-call.metadata=truncated
+    [@] main::_afterQuote();
+    [@vm.inferred-type.metadata=Instance of 'Foo[bar]'] main::_afterQuote();
+  }
+}
+''';
+
+      final graph = parseKernelRetainerDump(dump).graph;
+      final reach = RetainerSolver(graph).computeReachable();
+      expect(
+        reach.isReachable(
+          graph.nodeIdByKey('package:app/main.dart::_afterQuote')!,
+        ),
+        isTrue,
+      );
+    });
+
+    test('handles single-line empty class/extension, sealed classes, nested '
+        'mixin generics, empty input, and CRLF line endings', () {
+      expect(parseKernelRetainerDump('').graph.nodeCount, 1);
+
+      final dump =
+          '''
+main = main::main;
+library from "package:app/main.dart" as main {
+  class Empty {}
+  extension EmptyExt on core::Object {}
+  sealed class SealedBase extends core::Object {
+    [@vm.procedure-attributes.metadata=methodOrSetterCalledDynamically:false,getterCalledDynamically:false,hasThisUses:false,methodOrSetterSelectorId:110]
+    method ping() → void {
+      main::_sealedWork();
+    }
+  }
+  class SealedChild extends main::SealedBase {
+    synthetic constructor •() → main::SealedChild
+      : super core::Object::•()
+      ;
+  }
+  abstract mixin class ExtraMixin extends core::Object {
+    [@vm.procedure-attributes.metadata=methodOrSetterCalledDynamically:false,getterCalledDynamically:false,hasThisUses:false,methodOrSetterSelectorId:111]
+    method mixOp() → void {
+      main::_mixinWork();
+    }
+  }
+  class NestedMix = core::Map<core::String, core::List<core::int>> with main::ExtraMixin {
+    synthetic constructor •() → main::NestedMix
+      : super core::Object::•()
+      ;
+  }
+  static method _sealedWork() → void {}
+  static method _mixinWork() → void {}
+  static method main() → void {
+    final main::SealedBase s = new main::SealedChild::•();
+    s.{main::SealedBase::ping}(){() → void};
+    final main::NestedMix m = new main::NestedMix::•();
+    m.{main::ExtraMixin::mixOp}(){() → void};
+  }
+}
+library dart.core from "dart:core" as core {
+  class Object {
+    const constructor •() → core::Object;
+  }
+  class Map<K extends core::Object? = dynamic, V extends core::Object? = dynamic> extends core::Object {}
+  class List<E extends core::Object? = dynamic> extends core::Object {}
+  class String extends core::Object {}
+  class int extends core::Object {}
+}
+'''
+              .replaceAll('\n', '\r\n');
+
+      final parsed = parseKernelRetainerDump(dump);
+      final graph = parsed.graph;
+      final reach = RetainerSolver(graph).computeReachable();
+
+      // Empty class & extension did not swallow SealedBase or NestedMix.
+      expect(parsed.stats.classCount, 10);
+      // SealedBase is treated as abstract (not directly allocated), while
+      // SealedChild inherits SealedBase.ping.
+      expect(
+        graph.nodeIdByKey('alloc::package:app/main.dart::SealedBase'),
+        isNull,
+      );
+      expect(
+        reach.isReachable(
+          graph.nodeIdByKey('package:app/main.dart::_sealedWork')!,
+        ),
+        isTrue,
+      );
+      // Nested generics in mixin application resolved ExtraMixin properly.
+      expect(
+        reach.isReachable(
+          graph.nodeIdByKey('package:app/main.dart::_mixinWork')!,
+        ),
+        isTrue,
+      );
+    });
   });
 }

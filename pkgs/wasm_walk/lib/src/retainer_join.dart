@@ -30,25 +30,7 @@ import 'manifest.dart';
 import 'retainer_graph.dart';
 import 'treemap_exporter.dart';
 
-/// How a Wasm function from [ProbeManifest] was matched to a [RetainerNode].
-enum JoinMatchKind {
-  /// Exact `(libraryUri, className, memberName)` match with no normalization.
-  exact('exact'),
-
-  /// Matched after normalizing `dart2wasm` symbol suffixes or source-map URIs.
-  normalized('normalized'),
-
-  /// Matched via package-scoped, SDK-scoped, or unambiguous symbol fallback.
-  fallback('fallback'),
-
-  /// Could not be attributed to any member node in the retainer graph.
-  unmatched('unmatched');
-
-  /// Stable wire name used in JSON output.
-  final String wireName;
-
-  const JoinMatchKind(this.wireName);
-}
+enum _JoinMatchKind { exact, normalized, fallback, unmatched }
 
 /// Details of an unmatched Wasm function preserved for attribution
 /// transparency.
@@ -229,15 +211,11 @@ final class RetainerJoinResult {
   /// Underlying [CoverageReport] computed from the manifest and hit bitmap(s).
   final CoverageReport coverageReport;
 
-  /// Number of Wasm functions attributed to each matched graph node ID.
-  final Map<int, int> matchedFunctionCountsByNode;
-
   /// Creates an immutable [RetainerJoinResult].
   const RetainerJoinResult({
     required this.graph,
     required this.stats,
     required this.coverageReport,
-    required this.matchedFunctionCountsByNode,
   });
 }
 
@@ -278,15 +256,12 @@ RetainerJoinResult joinProbeManifestWithRetainerGraph(
     graph: weightedGraph,
     stats: acc.buildStats(),
     coverageReport: coverageReport,
-    matchedFunctionCountsByNode: Map<int, int>.unmodifiable(
-      acc.nodeMatchCounts,
-    ),
   );
 }
 
 final class _MatchOutcome {
   final int? nodeId;
-  final JoinMatchKind kind;
+  final _JoinMatchKind kind;
   final String? unmatchedCategory;
 
   const _MatchOutcome.matched(int this.nodeId, this.kind)
@@ -294,13 +269,12 @@ final class _MatchOutcome {
 
   const _MatchOutcome.unmatched(String this.unmatchedCategory)
     : nodeId = null,
-      kind = JoinMatchKind.unmatched;
+      kind = _JoinMatchKind.unmatched;
 }
 
 final class _JoinAccumulator {
   final int maxUnmatchedSamples;
   final Map<int, ({int totalBytes, int unhitBytes})> nodeWeights = {};
-  final Map<int, int> nodeMatchCounts = {};
   final Map<String, int> unmatchedBytesByCategory = {};
   final Map<String, int> unmatchedUnhitBytesByCategory = {};
   final List<UnmatchedFunctionInfo> unmatched = [];
@@ -338,18 +312,17 @@ final class _JoinAccumulator {
       totalBytes: (prev?.totalBytes ?? 0) + fn.totalBytes,
       unhitBytes: (prev?.unhitBytes ?? 0) + fn.unhitBytes,
     );
-    nodeMatchCounts[nodeId] = (nodeMatchCounts[nodeId] ?? 0) + 1;
   }
 
-  void _incrementMatchTier(JoinMatchKind kind) {
+  void _incrementMatchTier(_JoinMatchKind kind) {
     switch (kind) {
-      case JoinMatchKind.exact:
+      case _JoinMatchKind.exact:
         exactMatches += 1;
-      case JoinMatchKind.normalized:
+      case _JoinMatchKind.normalized:
         normalizedMatches += 1;
-      case JoinMatchKind.fallback:
+      case _JoinMatchKind.fallback:
         fallbackMatches += 1;
-      case JoinMatchKind.unmatched:
+      case _JoinMatchKind.unmatched:
         break;
     }
   }
@@ -483,19 +456,20 @@ final class _GraphMemberIndex {
         : null;
     final memberForms = _canonicalMemberForms(cls, rawMember);
     for (final form in memberForms) {
-      _indexMemberForm(node.id, uriInfo, cls, form);
+      _indexUriScope(node.id, uriInfo, cls, form, includeGlobal: true);
       if (fileUriInfo != null) {
-        _indexAlternateUri(node.id, fileUriInfo, cls, form);
+        _indexUriScope(node.id, fileUriInfo, cls, form, includeGlobal: false);
       }
     }
   }
 
-  void _indexAlternateUri(
+  void _indexUriScope(
     int nodeId,
     _NormalizedUri uriInfo,
     String cls,
-    String memberForm,
-  ) {
+    String memberForm, {
+    required bool includeGlobal,
+  }) {
     final normLib = uriInfo.libraryUri;
     if (normLib != null) {
       _normalized.putIfAbsent((normLib, cls, memberForm), () => nodeId);
@@ -509,27 +483,7 @@ final class _GraphMemberIndex {
     if (pkg != null) {
       _appendUnique(_byPackage, (pkg, cls, memberForm), nodeId);
     }
-  }
-
-  void _indexMemberForm(
-    int nodeId,
-    _NormalizedUri uriInfo,
-    String cls,
-    String memberForm,
-  ) {
-    final normLib = uriInfo.libraryUri;
-    if (normLib != null) {
-      _normalized.putIfAbsent((normLib, cls, memberForm), () => nodeId);
-      _appendUnique(_byLibMemberOnly, (normLib, memberForm), nodeId);
-    }
-    final relPath = uriInfo.libRelPath;
-    if (relPath != null) {
-      _appendUnique(_byRelPath, (relPath, cls, memberForm), nodeId);
-    }
-    final pkg = uriInfo.packageName;
-    if (pkg != null) {
-      _appendUnique(_byPackage, (pkg, cls, memberForm), nodeId);
-    }
+    if (!includeGlobal) return;
     if (uriInfo.isSdk) {
       _appendUnique(_sdkBySymbol, (cls, memberForm), nodeId);
     }
@@ -557,18 +511,18 @@ final class _GraphMemberIndex {
 
     final exactId = _tryExactMatch(effectiveRawUri, parsed);
     if (exactId != null) {
-      return _MatchOutcome.matched(exactId, JoinMatchKind.exact);
+      return _MatchOutcome.matched(exactId, _JoinMatchKind.exact);
     }
 
     final candidates = _buildSymbolCandidates(parsed);
     final normalizedId = _tryNormalizedMatch(uriInfo, candidates);
     if (normalizedId != null) {
-      return _MatchOutcome.matched(normalizedId, JoinMatchKind.normalized);
+      return _MatchOutcome.matched(normalizedId, _JoinMatchKind.normalized);
     }
 
     final fallbackId = _tryFallbackMatch(uriInfo, candidates);
     if (fallbackId != null) {
-      return _MatchOutcome.matched(fallbackId, JoinMatchKind.fallback);
+      return _MatchOutcome.matched(fallbackId, _JoinMatchKind.fallback);
     }
 
     return _MatchOutcome.unmatched(
@@ -591,7 +545,7 @@ final class _GraphMemberIndex {
       if (hit != null) return hit;
     }
     final relPath = uriInfo.libRelPath;
-    if (relPath != null) {
+    if (uriInfo.wasNormalized && relPath != null) {
       return _firstScopedCandidate(_byRelPath, relPath, candidates, uriInfo);
     }
     return null;
@@ -609,16 +563,12 @@ final class _GraphMemberIndex {
     final libMemberHit = _firstLibMemberOnly(uriInfo, candidates);
     if (libMemberHit != null) return libMemberHit;
     if (uriInfo.isSdk) {
-      final hit = _firstSymbolCandidate(_sdkBySymbol, candidates, uriInfo);
-      if (hit != null) return hit;
+      return _firstSymbolCandidate(_sdkBySymbol, candidates, uriInfo);
     }
-    final allowTopLevel = uriInfo.libraryUri == null;
-    return _firstSymbolCandidate(
-      _globalBySymbol,
-      candidates,
-      uriInfo,
-      requireClass: !allowTopLevel,
-    );
+    if (uriInfo.libraryUri != null || uriInfo.packageName != null) {
+      return null;
+    }
+    return _firstSymbolCandidate(_globalBySymbol, candidates, uriInfo);
   }
 
   int? _firstLibMemberOnly(
@@ -663,11 +613,9 @@ final class _GraphMemberIndex {
   int? _firstSymbolCandidate(
     Map<(String, String), List<int>> table,
     List<(String, String)> candidates,
-    _NormalizedUri uriInfo, {
-    bool requireClass = false,
-  }) {
+    _NormalizedUri uriInfo,
+  ) {
     for (final (cls, member) in candidates) {
-      if (requireClass && cls.isEmpty) continue;
       final hit = _pickUnique(table[(cls, member)], uriInfo);
       if (hit != null) return hit;
     }
@@ -1067,7 +1015,8 @@ _NormalizedUri _normalizeSdkUri(String rawUri) {
 
 _NormalizedUri _normalizeFileUri(String rawUri) {
   final parsed = Uri.tryParse(rawUri);
-  final path = parsed?.path ?? rawUri.substring('file://'.length);
+  final rawPath = parsed?.path ?? rawUri.substring('file://'.length);
+  final path = rawPath.replaceAll('\\', '/');
   final libIdx = path.lastIndexOf('/lib/');
   if (libIdx <= 0) {
     return _NormalizedUri(

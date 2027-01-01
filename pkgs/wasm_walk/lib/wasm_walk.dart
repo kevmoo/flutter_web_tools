@@ -41,14 +41,8 @@ export 'src/kernel_retainer_parser.dart'
     show
         KernelParseResult,
         KernelParseStats,
-        kernelClassAllocKey,
-        kernelDevirtSelectorKey,
-        kernelDynamicSelectorKey,
-        kernelMemberKey,
-        kernelSelectorKey,
         parseKernelRetainerDump,
-        parseKernelRetainerFile,
-        programRootKey;
+        parseKernelRetainerFile;
 export 'src/manifest.dart'
     show
         CoverageReport,
@@ -65,12 +59,9 @@ export 'src/retainer_graph.dart'
         RetainerGraph,
         RetainerGraphBuilder,
         RetainerNode,
-        RetainerNodeKind,
-        isCrossPackageUris,
-        packageNameFromUri;
+        RetainerNodeKind;
 export 'src/retainer_join.dart'
     show
-        JoinMatchKind,
         JoinStats,
         RetainerJoinResult,
         UnmatchedFunctionInfo,

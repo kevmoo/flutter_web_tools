@@ -138,7 +138,10 @@ final class KernelParseResult {
 /// `--dump-kernel-after-tfa`) into an AND-OR [RetainerGraph].
 KernelParseResult parseKernelRetainerDump(String source) {
   final sw = Stopwatch()..start();
-  final lines = source.split('\n');
+  final normalized = source.contains('\r')
+      ? source.replaceAll('\r\n', '\n').replaceAll('\r', '\n')
+      : source;
+  final lines = normalized.split('\n');
   final constantsStart = _findConstantsStart(lines);
   final constants = _parseConstantTable(lines, constantsStart);
   final program = _parseProgramStructure(lines, constantsStart, constants);
@@ -434,14 +437,12 @@ List<String> _extractConstIds(String text) => [
 final class _ProcedureAttrs {
   final bool methodOrSetterCalledDynamically;
   final bool getterCalledDynamically;
-  final bool hasTearOffUses;
   final int methodOrSetterSelectorId;
   final int getterSelectorId;
 
   const _ProcedureAttrs({
     this.methodOrSetterCalledDynamically = false,
     this.getterCalledDynamically = false,
-    this.hasTearOffUses = false,
     this.methodOrSetterSelectorId = 0,
     this.getterSelectorId = 0,
   });
@@ -483,7 +484,6 @@ final class _ParsedClass {
   final _ParsedLibrary library;
   final String name;
   final bool isAbstract;
-  final bool isEnum;
   final bool isEntryPoint;
   final bool isRecordClass;
   final (String, String)? superRef;
@@ -495,7 +495,6 @@ final class _ParsedClass {
     required this.library,
     required this.name,
     required this.isAbstract,
-    required this.isEnum,
     required this.isEntryPoint,
     required this.isRecordClass,
     this.superRef,
@@ -689,15 +688,17 @@ final class _StructureParserState {
         trimmed.startsWith('extension type ')) {
       currentMember = null;
       pending.reset();
-      inExtensionBlock = trimmed.endsWith('{');
+      inExtensionBlock = _netBraces(trimmed) > 0;
       return;
     }
     final parsedClass = _tryParseClassHeader(trimmed, lib, pending);
     if (parsedClass != null) {
       currentMember = null;
       pending.reset();
-      currentClass = parsedClass;
       program.registerClass(parsedClass);
+      if (_netBraces(trimmed) > 0) {
+        currentClass = parsedClass;
+      }
       return;
     }
     final member = _tryParseMemberHeader(
@@ -807,8 +808,11 @@ final RegExp _classHeaderRe = RegExp(
 final RegExp _extendsRe = RegExp(
   r'\bextends\s+([a-zA-Z0-9_$]+)::([a-zA-Z0-9_$&]+)',
 );
-final RegExp _mixinAppRe = RegExp(
-  r'=\s*([a-zA-Z0-9_$]+)::([a-zA-Z0-9_$&]+)(?:<[^>]*>)?\s+with\s+([a-zA-Z0-9_$]+)::([a-zA-Z0-9_$&]+)',
+final RegExp _mixinSuperRe = RegExp(
+  r'^\s*=\s*([a-zA-Z0-9_$]+)::([a-zA-Z0-9_$&]+)',
+);
+final RegExp _mixinWithRe = RegExp(
+  r'^\s+with\s+([a-zA-Z0-9_$]+)::([a-zA-Z0-9_$&]+)',
 );
 final RegExp _fromLineCommentRe = RegExp(r'//\s*from\s+(\S+)');
 final RegExp _fromBlockCommentRe = RegExp(r'/\*\s*from\s+(\S+)\s*\*/');
@@ -821,8 +825,8 @@ _ParsedClass? _tryParseClassHeader(
   final match = _classHeaderRe.firstMatch(trimmed);
   if (match == null) return null;
   final name = match.group(1)!;
-  final isAbstract = trimmed.startsWith('abstract ');
-  final isEnum = trimmed.contains('isEnum');
+  final isAbstract =
+      trimmed.startsWith('abstract ') || trimmed.startsWith('sealed ');
   final fileUri = _fromLineCommentRe.firstMatch(trimmed)?.group(1);
 
   final afterName = trimmed.substring(match.end);
@@ -830,30 +834,41 @@ _ParsedClass? _tryParseClassHeader(
       ? _skipBalancedAnglePrefix(afterName)
       : afterName;
 
-  (String, String)? superRef;
-  (String, String)? mixinRef;
-  final mixinMatch = _mixinAppRe.firstMatch(afterTypeParams);
-  if (mixinMatch != null) {
-    superRef = (mixinMatch.group(1)!, mixinMatch.group(2)!);
-    mixinRef = (mixinMatch.group(3)!, mixinMatch.group(4)!);
-  } else {
-    final extMatch = _extendsRe.firstMatch(afterTypeParams);
-    if (extMatch != null) {
-      superRef = (extMatch.group(1)!, extMatch.group(2)!);
-    }
-  }
+  final (superRef, mixinRef) = _parseClassSuperAndMixin(afterTypeParams);
 
   return _ParsedClass(
     library: lib,
     name: name,
     isAbstract: isAbstract,
-    isEnum: isEnum,
     isEntryPoint: meta.isEntryPoint || meta.isClassId,
     isRecordClass: meta.isRecordClass,
     superRef: superRef,
     mixinRef: mixinRef,
     fileUri: fileUri,
   );
+}
+
+((String, String)?, (String, String)?) _parseClassSuperAndMixin(
+  String afterTypeParams,
+) {
+  final superMatch = _mixinSuperRe.firstMatch(afterTypeParams);
+  if (superMatch != null) {
+    final superRef = (superMatch.group(1)!, superMatch.group(2)!);
+    final rest = afterTypeParams.substring(superMatch.end);
+    final afterSuperArgs = rest.startsWith('<')
+        ? _skipBalancedAnglePrefix(rest)
+        : rest;
+    final withMatch = _mixinWithRe.firstMatch(afterSuperArgs);
+    final mixinRef = withMatch == null
+        ? null
+        : (withMatch.group(1)!, withMatch.group(2)!);
+    return (superRef, mixinRef);
+  }
+  final extMatch = _extendsRe.firstMatch(afterTypeParams);
+  if (extMatch != null) {
+    return ((extMatch.group(1)!, extMatch.group(2)!), null);
+  }
+  return (null, null);
 }
 
 void _parseDeclarationMetadataLine(String trimmed, _PendingMeta pending) {
@@ -866,7 +881,6 @@ void _parseDeclarationMetadataLine(String trimmed, _PendingMeta pending) {
   final body = trimmed.substring(tag.length, trimmed.length - 1);
   var methodDyn = true;
   var getterDyn = true;
-  var tearOffUses = true;
   var methodSel = 0;
   var getterSel = 0;
 
@@ -875,8 +889,6 @@ void _parseDeclarationMetadataLine(String trimmed, _PendingMeta pending) {
       methodDyn = false;
     } else if (part == 'getterCalledDynamically:false') {
       getterDyn = false;
-    } else if (part == 'hasTearOffUses:false') {
-      tearOffUses = false;
     } else if (part.startsWith('methodOrSetterSelectorId:')) {
       methodSel = int.tryParse(part.substring(25)) ?? 0;
     } else if (part.startsWith('getterSelectorId:')) {
@@ -886,7 +898,6 @@ void _parseDeclarationMetadataLine(String trimmed, _PendingMeta pending) {
   pending.procedureAttrs = _ProcedureAttrs(
     methodOrSetterCalledDynamically: methodDyn,
     getterCalledDynamically: getterDyn,
-    hasTearOffUses: tearOffUses,
     methodOrSetterSelectorId: methodSel,
     getterSelectorId: getterSel,
   );
@@ -1178,8 +1189,6 @@ final class _GraphWiringContext {
     final id = builder.addNode(
       kind: RetainerNodeKind.selector,
       key: kernelSelectorKey(selectorId, isGetter: isGetter),
-      libraryUri: exemplar.library.importUri,
-      className: exemplar.enclosingClass?.name,
       memberName: label,
     );
     map[selectorId] = id;
@@ -1558,18 +1567,22 @@ void _scanMemberBodyLines(
 
   for (var i = member.startLine + 1; i <= member.endLine; i++) {
     final line = lines[i];
-    final opensPlatform = _isPlatformBranchHeader(line);
-    _scanCodeLine(
+    final outerDepth = braceDepth;
+    final stripped = _stripStringsCommentsAndMetadata(line);
+    final net = _netBraces(stripped.cleanCode);
+    final isPlatformHeader = _isPlatformBranchHeader(stripped.cleanCode, line);
+    _scanStrippedLine(
+      stripped,
       line,
       member,
       fromId,
       ctx,
-      inPlatformBranch: platformDepth != null || opensPlatform,
+      inPlatformBranch: platformDepth != null || isPlatformHeader,
       defaultEdgeKind: defaultKind,
     );
-    braceDepth += _netBraces(line);
-    if (opensPlatform && platformDepth == null) {
-      platformDepth = braceDepth;
+    braceDepth = outerDepth + net;
+    if (isPlatformHeader && platformDepth == null && net > 0) {
+      platformDepth = outerDepth + 1;
     } else if (platformDepth != null && braceDepth < platformDepth) {
       platformDepth = null;
     }
@@ -1619,9 +1632,17 @@ void _scanDefaultParameters(
   );
 }
 
-bool _isPlatformBranchHeader(String line) =>
-    line.contains('TargetPlatform') &&
-    (line.contains('switch(') || line.contains('if(') || line.contains('=='));
+bool _isPlatformBranchHeader(String cleanCode, String rawLine) {
+  if (cleanCode.contains('TargetPlatform') &&
+      (cleanCode.contains('switch(') ||
+          cleanCode.contains('if(') ||
+          cleanCode.contains('=='))) {
+    return true;
+  }
+  return cleanCode.contains('switch(') &&
+      rawLine.contains('isExplicitlyExhaustive') &&
+      rawLine.contains('TargetPlatform');
+}
 
 void _scanCodeLine(
   String rawLine,
@@ -1633,16 +1654,38 @@ void _scanCodeLine(
 }) {
   if (rawLine.contains('[@vm.unreachable.metadata=')) return;
   final stripped = _stripStringsCommentsAndMetadata(rawLine);
-  final code = stripped.cleanCode;
-  final accessNames = _collectLineAccessNames(code);
-  final devirtNameCounts = _emitDirectCallMetadataEdges(
-    stripped.directCallPayloads,
+  _scanStrippedLine(
+    stripped,
+    rawLine,
     caller,
     fromId,
     ctx,
-    accessNames: accessNames,
     inPlatformBranch: inPlatformBranch,
+    defaultEdgeKind: defaultEdgeKind,
   );
+}
+
+void _scanStrippedLine(
+  _StrippedLine stripped,
+  String rawLine,
+  _ParsedMember caller,
+  int fromId,
+  _GraphWiringContext ctx, {
+  required bool inPlatformBranch,
+  required RetainerEdgeKind defaultEdgeKind,
+}) {
+  if (rawLine.contains('[@vm.unreachable.metadata=')) return;
+  final code = stripped.cleanCode;
+  final devirtNameCounts = stripped.directCallPayloads.isEmpty
+      ? <String, int>{}
+      : _emitDirectCallMetadataEdges(
+          stripped.directCallPayloads,
+          caller,
+          fromId,
+          ctx,
+          accessNames: _collectLineAccessNames(code),
+          inPlatformBranch: inPlatformBranch,
+        );
 
   final edgeKind = inPlatformBranch
       ? RetainerEdgeKind.platformBranch
@@ -1653,6 +1696,7 @@ void _scanCodeLine(
   _emitConstantEdges(code, fromId, ctx, edgeKind);
   _emitInstanceSelectorEdges(
     code,
+    caller,
     fromId,
     ctx,
     devirtNameCounts,
@@ -1696,24 +1740,39 @@ _StrippedLine _stripStringsCommentsAndMetadata(String line) {
 
 int _tryConsumeSpecialSpan(String line, int i, List<String> directCalls) {
   final c = line.codeUnitAt(i);
-  if (c == 0x22) return _skipStringLiteral(line, i);
-  if (c == 0x2F && i + 1 < line.length && line.codeUnitAt(i + 1) == 0x2A) {
-    final end = line.indexOf('*/', i + 2);
-    return end == -1 ? line.length : end + 2;
-  }
+  if (c == 0x22) return _skipQuotedLiteral(line, i, 0x22);
+  final afterComment = _trySkipBlockComment(line, i);
+  if (afterComment != -1) return afterComment;
   if (c == 0x5B && i + 1 < line.length && line.codeUnitAt(i + 1) == 0x40) {
-    final end = _findBalancedBracketEnd(line, i);
-    final meta = line.substring(i + 2, end);
-    const dcTag = 'vm.direct-call.metadata=';
-    if (meta.startsWith(dcTag)) {
-      directCalls.add(meta.substring(dcTag.length));
-    }
-    return end + 1;
+    return _consumeMetadataSpan(line, i, directCalls);
   }
   return -1;
 }
 
-int _skipStringLiteral(String line, int startQuote) {
+int _trySkipBlockComment(String line, int i) {
+  if (line.codeUnitAt(i) != 0x2F ||
+      i + 1 >= line.length ||
+      line.codeUnitAt(i + 1) != 0x2A) {
+    return -1;
+  }
+  final end = line.indexOf('*/', i + 2);
+  return end == -1 ? line.length : end + 2;
+}
+
+int _consumeMetadataSpan(String line, int start, List<String> directCalls) {
+  final end = _findBalancedBracketEnd(line, start);
+  if (end == -1) return line.length;
+  if (end > start + 2) {
+    final meta = line.substring(start + 2, end);
+    const dcTag = 'vm.direct-call.metadata=';
+    if (meta.startsWith(dcTag)) {
+      directCalls.add(meta.substring(dcTag.length));
+    }
+  }
+  return end + 1;
+}
+
+int _skipQuotedLiteral(String line, int startQuote, int quoteCodeUnit) {
   var i = startQuote + 1;
   while (i < line.length) {
     final c = line.codeUnitAt(i);
@@ -1721,7 +1780,7 @@ int _skipStringLiteral(String line, int startQuote) {
       i += 2;
       continue;
     }
-    if (c == 0x22) return i + 1;
+    if (c == quoteCodeUnit) return i + 1;
     i++;
   }
   return line.length;
@@ -1732,8 +1791,8 @@ int _findBalancedBracketEnd(String line, int openIndex) {
   var i = openIndex;
   while (i < line.length) {
     final c = line.codeUnitAt(i);
-    if (c == 0x22) {
-      i = _skipStringLiteral(line, i);
+    if (c == 0x22 || c == 0x27) {
+      i = _skipQuotedLiteral(line, i, c);
       continue;
     }
     if (c == 0x5B) {
@@ -1744,7 +1803,7 @@ int _findBalancedBracketEnd(String line, int openIndex) {
     }
     i++;
   }
-  return line.length - 1;
+  return -1;
 }
 
 ({Set<String> reads, Set<String> writes}) _collectLineAccessNames(String code) {
@@ -1756,7 +1815,7 @@ int _findBalancedBracketEnd(String line, int openIndex) {
       isCtor: false,
       isSet: false,
     );
-    if (_isFollowedByAssignment(code.substring(m.end))) {
+    if (_isFollowedByAssignment(code, m.end)) {
       writes.add(name);
     } else {
       reads.add(name);
@@ -1918,6 +1977,11 @@ RetainerEdgeKind _directEdgeKind(
 }
 
 bool _isSameClass(_ParsedMember caller, _ParsedMember target) {
+  if (caller.isStatic ||
+      caller.kind == _MemberKind.factory ||
+      caller.kind == _MemberKind.constructor) {
+    return false;
+  }
   final callerCls = caller.enclosingClass;
   final targetCls = target.enclosingClass;
   return callerCls != null && callerCls == targetCls;
@@ -2017,7 +2081,7 @@ void _emitInitAndSuperEdges(
     _wireConstructorRef(ctx, fromId, cls, m.group(3)!, baseKind);
   }
   for (final m in _superMemberRe.allMatches(code)) {
-    final isSetter = _isFollowedByAssignment(code.substring(m.end));
+    final isSetter = _isFollowedByAssignment(code, m.end);
     final memberName = _normalizeMemberToken(
       m.group(3)!,
       isCtor: false,
@@ -2163,6 +2227,7 @@ final RegExp _instanceAccessRe = RegExp(
 
 void _emitInstanceSelectorEdges(
   String code,
+  _ParsedMember caller,
   int fromId,
   _GraphWiringContext ctx,
   Map<String, int> devirtNameCounts, {
@@ -2173,25 +2238,33 @@ void _emitInstanceSelectorEdges(
       : RetainerEdgeKind.selectorCall;
 
   for (final m in _instanceAccessRe.allMatches(code)) {
-    if (m.start >= 5 && code.substring(m.start - 5, m.start) == 'super') {
+    if (m.start >= 5 && code.startsWith('super', m.start - 5)) {
       continue;
     }
-    _emitSingleInstanceAccess(code, m, fromId, ctx, devirtNameCounts, edgeKind);
+    _emitSingleInstanceAccess(
+      code,
+      m,
+      caller,
+      fromId,
+      ctx,
+      devirtNameCounts,
+      edgeKind,
+    );
   }
 }
 
 void _emitSingleInstanceAccess(
   String code,
   RegExpMatch m,
+  _ParsedMember caller,
   int fromId,
   _GraphWiringContext ctx,
   Map<String, int> devirtNameCounts,
   RetainerEdgeKind edgeKind,
 ) {
   final isEquals = code.codeUnitAt(m.start) == 0x3D;
-  final tail = code.substring(m.end);
-  final isSetter = _isFollowedByAssignment(tail);
-  final isCall = isEquals || isSetter || _isFollowedByCall(tail);
+  final isSetter = _isFollowedByAssignment(code, m.end);
+  final isCall = isEquals || isSetter || _isFollowedByCall(code, m.end);
   final memberName = _normalizeMemberToken(
     m.group(3)!,
     isCtor: false,
@@ -2219,33 +2292,41 @@ void _emitSingleInstanceAccess(
     isGetter: !isCall,
     exemplar: ifaceMember,
   );
-  ctx.builder.addEdge(from: fromId, to: selNodeId, kind: edgeKind);
+  ctx.builder.addEdge(
+    from: fromId,
+    to: selNodeId,
+    kind: edgeKind,
+    isCrossPackage: isCrossPackageUris(
+      caller.library.importUri,
+      ifaceMember.library.importUri,
+    ),
+  );
 }
 
-bool _isFollowedByCall(String tail) {
-  var i = 0;
-  while (i < tail.length && tail.codeUnitAt(i) == 0x7B) {
-    final close = tail.indexOf('}', i);
+bool _isFollowedByCall(String code, int start) {
+  var i = start;
+  while (i < code.length && code.codeUnitAt(i) == 0x7B) {
+    final close = code.indexOf('}', i);
     if (close == -1) break;
     i = close + 1;
   }
-  if (i < tail.length && tail.codeUnitAt(i) == 0x3C) {
-    final close = _findBalancedAngleEnd(tail, i);
+  if (i < code.length && code.codeUnitAt(i) == 0x3C) {
+    final close = _findBalancedAngleEnd(code, i);
     if (close != -1) i = close + 1;
   }
-  return i < tail.length && tail.codeUnitAt(i) == 0x28;
+  return i < code.length && code.codeUnitAt(i) == 0x28;
 }
 
-bool _isFollowedByAssignment(String tail) {
-  var i = 0;
-  while (i < tail.length && tail.codeUnitAt(i) == 0x7B) {
-    final close = tail.indexOf('}', i);
+bool _isFollowedByAssignment(String code, int start) {
+  var i = start;
+  while (i < code.length && code.codeUnitAt(i) == 0x7B) {
+    final close = code.indexOf('}', i);
     if (close == -1) break;
     i = close + 1;
   }
-  i = _skipSpaces(tail, i);
-  if (i >= tail.length || tail.codeUnitAt(i) != 0x3D) return false;
-  return i + 1 >= tail.length || tail.codeUnitAt(i + 1) != 0x3D;
+  i = _skipSpaces(code, i);
+  if (i >= code.length || code.codeUnitAt(i) != 0x3D) return false;
+  return i + 1 >= code.length || code.codeUnitAt(i + 1) != 0x3D;
 }
 
 String _skipBalancedAnglePrefix(String text) {
@@ -2307,7 +2388,7 @@ void _emitDynamicSelectorEdges(
   for (final m in _dynAccessRe.allMatches(code)) {
     final name = m.group(1)!;
     if (_consumeDevirtCount(devirtNameCounts, name, isSetter: false)) continue;
-    final isCall = _isFollowedByCall(code.substring(m.end));
+    final isCall = _isFollowedByCall(code, m.end);
     final selId = ctx.internDynamicSelector(name, isGetter: !isCall);
     ctx.builder.addEdge(from: fromId, to: selId, kind: edgeKind);
   }
@@ -2334,7 +2415,7 @@ void _emitStaticClassEdges(
 ) {
   for (final m in _threePartRefRe.allMatches(code)) {
     if (_isExcludedThreePartContext(code, m.start, m.end)) continue;
-    final isSetter = _isFollowedByAssignment(code.substring(m.end));
+    final isSetter = _isFollowedByAssignment(code, m.end);
     final target = _lookupClassMember(
       ctx.program,
       m.group(1)!,
@@ -2363,7 +2444,7 @@ void _emitTopLevelEdges(
     final lib = ctx.program.byPrefix[m.group(1)!];
     if (lib == null) continue;
     final rawName = m.group(2)!;
-    final isSetter = _isFollowedByAssignment(code.substring(m.end));
+    final isSetter = _isFollowedByAssignment(code, m.end);
     final target = isSetter
         ? (lib.topLevelMembers['$rawName='] ?? lib.topLevelMembers[rawName])
         : lib.topLevelMembers[rawName];
@@ -2384,16 +2465,18 @@ RetainerEdgeKind _staticRefEdgeKind(
     : baseKind;
 
 bool _isExcludedThreePartContext(String code, int start, int end) {
-  if (start >= 2) {
-    final prev2 = code.substring(start - 2, start);
-    if (prev2 == '.{' || prev2 == '={') return true;
+  if (start >= 2 && code.codeUnitAt(start - 1) == 0x7B) {
+    final prev = code.codeUnitAt(start - 2);
+    if (prev == 0x2E || prev == 0x3D) return true;
   }
-  final tail = code.substring(end);
-  if (_isFollowedByAssignment(tail)) {
-    final before = code.substring(0, start).trimRight();
-    if (before.endsWith(':') || before.endsWith(',')) return true;
+  if (!_isFollowedByAssignment(code, end)) return false;
+  var prevIdx = start - 1;
+  while (prevIdx >= 0 && code.codeUnitAt(prevIdx) == 0x20) {
+    prevIdx--;
   }
-  return false;
+  if (prevIdx < 0) return false;
+  final c = code.codeUnitAt(prevIdx);
+  return c == 0x3A || c == 0x2C;
 }
 
 // ---------------------------------------------------------------------------
@@ -2508,7 +2591,7 @@ int _findTopLevelChar(String text, int targetCodeUnit) {
   for (var i = 0; i < text.length; i++) {
     final c = text.codeUnitAt(i);
     if (c == 0x22) {
-      i = _skipStringLiteral(text, i) - 1;
+      i = _skipQuotedLiteral(text, i, 0x22) - 1;
       continue;
     }
     if (c == 0x28 || c == 0x3C || c == 0x5B) {
@@ -2524,14 +2607,21 @@ int _findTopLevelChar(String text, int targetCodeUnit) {
 
 int _netBraces(String line) {
   var delta = 0;
-  for (var i = 0; i < line.length; i++) {
+  var i = 0;
+  while (i < line.length) {
     final c = line.codeUnitAt(i);
-    if (c == 0x22) {
-      i = _skipStringLiteral(line, i) - 1;
+    if (c == 0x22 || c == 0x27) {
+      i = _skipQuotedLiteral(line, i, c);
+      continue;
+    }
+    final afterComment = _trySkipBlockComment(line, i);
+    if (afterComment != -1) {
+      i = afterComment;
       continue;
     }
     if (c == 0x7B) delta++;
     if (c == 0x7D) delta--;
+    i++;
   }
   return delta;
 }

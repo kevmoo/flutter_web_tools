@@ -187,12 +187,12 @@ final class RetainersCommand extends Command<int> {
     final graph = joinResult?.graph ?? parsed.graph;
     final solver = RetainerSolver(graph);
     final preservedNodes = coldOnly
-        ? _collectReachableHitNodes(graph, solver)
+        ? solver.collectReachableHitNodes()
         : const <int>{};
     final policy = coldOnly
         ? basePolicy.copyWith(
             name: '${basePolicy.name}+cold-only',
-            excludedToNodes: _computeHotNodes(graph, solver),
+            excludedToNodes: solver.computeHotNodes(),
           )
         : basePolicy;
 
@@ -299,24 +299,9 @@ final class RetainersCommand extends Command<int> {
     final reach = solver.computeReachable();
     final targetNodes = _matchTargetPatterns(ctx.graph, patterns);
     final targetStats = _computeTargetStats(ctx.graph, targetNodes, reach);
-    final searchLimit = math.max(ctx.top, 20);
-    final search = targetNodes.isEmpty
-        ? const CutSearchResult(
-            targetNodeIds: {},
-            cutSets: [],
-            alreadyUnreachable: true,
-          )
-        : solver.findMinimalCutSets(
-            targetNodes,
-            policy: ctx.policy,
-            preservedNodes: ctx.preservedNodes,
-            maxK: ctx.maxK,
-            extraDepth: ctx.extraDepth,
-            maxResults: searchLimit,
-            maxSearchTime: ctx.maxSearchTime,
-          );
+    final search = _searchTargetCutSets(ctx, solver, targetNodes, reach);
     final witnessLimit = ctx.top == 0 ? 0 : math.min(5, ctx.top);
-    final witnesses = targetNodes.isEmpty
+    final witnesses = targetNodes.isEmpty || witnessLimit == 0
         ? const <RetentionWitness>[]
         : solver.explainTargets(targetNodes, maxWitnesses: witnessLimit);
 
@@ -340,8 +325,45 @@ final class RetainersCommand extends Command<int> {
 
     _writeHeader(ctx, reach);
     _writeTargetSummary(ctx, patterns, targetStats, search);
-    _writeCutSetsSection(ctx, search);
-    _writeWitnessesSection(ctx.graph, witnesses);
+    if (targetNodes.isNotEmpty && ctx.top > 0) {
+      _writeCutSetsSection(ctx, search);
+      _writeWitnessesSection(ctx.graph, witnesses);
+    }
+  }
+
+  CutSearchResult _searchTargetCutSets(
+    _RetainerContext ctx,
+    RetainerSolver solver,
+    Set<int> targetNodes,
+    ReachabilityResult reach,
+  ) {
+    if (targetNodes.isEmpty) {
+      return const CutSearchResult(
+        targetNodeIds: {},
+        cutSets: [],
+        alreadyUnreachable: true,
+      );
+    }
+    if (ctx.top == 0) {
+      final activeTargets = {
+        for (final id in targetNodes)
+          if (reach.isReachable(id)) id,
+      };
+      return CutSearchResult(
+        targetNodeIds: activeTargets,
+        cutSets: const [],
+        alreadyUnreachable: activeTargets.isEmpty,
+      );
+    }
+    return solver.findMinimalCutSets(
+      targetNodes,
+      policy: ctx.policy,
+      preservedNodes: ctx.preservedNodes,
+      maxK: ctx.maxK,
+      extraDepth: ctx.extraDepth,
+      maxResults: math.max(ctx.top, 20),
+      maxSearchTime: ctx.maxSearchTime,
+    );
   }
 
   void _runCutMode(
@@ -403,6 +425,9 @@ final class RetainersCommand extends Command<int> {
   Set<int> _matchSingleCutSpec(RetainerGraph graph, String spec) {
     final parsedId = int.tryParse(spec);
     if (parsedId != null) {
+      if (graph.edgeCount == 0) {
+        usageException('Graph has no edges (cannot match edge ID $parsedId).');
+      }
       if (parsedId < 0 || parsedId >= graph.edgeCount) {
         usageException(
           'Edge ID $parsedId out of range (0..${graph.edgeCount - 1}).',
@@ -439,8 +464,8 @@ final class RetainersCommand extends Command<int> {
     }
     final matched = <int>{};
     for (final edge in graph.edges) {
-      if (_nodeMatchesNeedle(graph.nodes[edge.from], fromNeedle) &&
-          _nodeMatchesNeedle(graph.nodes[edge.to], toNeedle)) {
+      if (graph.nodes[edge.from].matchesLowercase(fromNeedle) &&
+          graph.nodes[edge.to].matchesLowercase(toNeedle)) {
         matched.add(edge.id);
       }
     }
@@ -958,14 +983,6 @@ int _compareNodesByImpact(RetainerNode a, RetainerNode b) {
   return a.key.compareTo(b.key);
 }
 
-bool _nodeMatchesNeedle(RetainerNode node, String needle) =>
-    node.key.toLowerCase().contains(needle) ||
-    node.displayLabel.toLowerCase().contains(needle) ||
-    node.qualifiedLabel.toLowerCase().contains(needle) ||
-    (node.libraryUri?.toLowerCase().contains(needle) ?? false) ||
-    (node.className?.toLowerCase().contains(needle) ?? false) ||
-    (node.memberName?.toLowerCase().contains(needle) ?? false);
-
 _CutDisambiguationWarning? _checkCrossPackageAmbiguity(
   RetainerGraph graph,
   String spec,
@@ -1009,77 +1026,6 @@ String _formatImpactMetric({
   final hitBytes = totalBytes - unhitBytes;
   return 'frees $unhitBytes B unhit '
       '($hitBytes B hit, $totalBytes B total, $nodeCount node(s))';
-}
-
-Set<int> _collectReachableHitNodes(RetainerGraph graph, RetainerSolver solver) {
-  final reach = solver.computeReachable();
-  return {
-    for (final node in graph.nodes)
-      if (reach.isReachable(node.id) && node.totalBytes > node.unhitBytes)
-        node.id,
-  };
-}
-
-Set<int> _computeHotNodes(RetainerGraph graph, RetainerSolver solver) {
-  final reach = solver.computeReachable();
-  final dom = solver.computeDominators();
-  final hot = <int>{};
-  final queue = <int>[];
-  for (final node in graph.nodes) {
-    final id = node.id;
-    if (!reach.isReachable(id)) continue;
-    final directlyHit = node.totalBytes > node.unhitBytes;
-    final dominatesHit =
-        dom.dominatedTotalBytes[id] > dom.dominatedUnhitBytes[id];
-    if (directlyHit || dominatesHit) {
-      hot.add(id);
-      queue.add(id);
-    }
-  }
-  _propagateHotDispatchInputs(graph, reach, hot, queue);
-  return hot;
-}
-
-void _propagateHotDispatchInputs(
-  RetainerGraph graph,
-  ReachabilityResult reach,
-  Set<int> hot,
-  List<int> queue,
-) {
-  var head = 0;
-  while (head < queue.length) {
-    final v = queue[head++];
-    if (graph.nodes[v].isAndGate) {
-      for (final edge in graph.incomingEdges(v)) {
-        if (edge.kind == RetainerEdgeKind.dispatchTarget &&
-            hot.add(edge.from)) {
-          queue.add(edge.from);
-        }
-      }
-      continue;
-    }
-    final solePred = _singleReachableDispatchPred(graph, reach, v);
-    if (solePred != null && hot.add(solePred)) {
-      queue.add(solePred);
-    }
-  }
-}
-
-int? _singleReachableDispatchPred(
-  RetainerGraph graph,
-  ReachabilityResult reach,
-  int nodeId,
-) {
-  int? onlyPred;
-  var count = 0;
-  for (final edge in graph.incomingEdges(nodeId)) {
-    if (!reach.isReachable(edge.from)) continue;
-    count += 1;
-    if (count > 1) return null;
-    if (edge.kind != RetainerEdgeKind.dispatchTarget) return null;
-    onlyPred = edge.from;
-  }
-  return onlyPred;
 }
 
 String _formatCompactWitness(

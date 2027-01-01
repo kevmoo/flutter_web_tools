@@ -376,8 +376,166 @@ void _registerGraphAndPolicyTests() {
         // matchNodes can target package-qualified labels directly.
         expect(graph.matchNodes('material_ui:Theme.of'), equals({matTheme}));
         expect(graph.matchNodes('flutter:Theme.of'), equals({fluTheme}));
+        expect(graph.nodes[matTheme].matchesLowercase('theme.of'), isTrue);
+        expect(
+          graph.nodes[matTheme].matchesLowercase('material_ui:theme.of'),
+          isTrue,
+        );
+        expect(
+          graph.nodes[matTheme].matchesLowercase('flutter:theme.of'),
+          isFalse,
+        );
       },
     );
+
+    test('validates inputs, empty/zero-root/self-loop graphs, 64-bit weights, '
+        'and unmodifiable typed-data views', () {
+      // Empty graph (0 nodes, 0 edges).
+      final emptyGraph = RetainerGraphBuilder().build();
+      final emptySolver = RetainerSolver(emptyGraph);
+      expect(emptySolver.computeReachable().reachableNodeCount, equals(0));
+      expect(emptySolver.computeDominators().sccCount, equals(0));
+      expect(emptySolver.rankSingleCuts(), isEmpty);
+      expect(emptySolver.collectReachableHitNodes(), isEmpty);
+      expect(emptySolver.computeHotNodes(), isEmpty);
+      expect(emptySolver.simulateCut(const {}).freedNodeCount, equals(0));
+      expect(
+        emptySolver.findMinimalCutSets(const {}).alreadyUnreachable,
+        isTrue,
+      );
+
+      // Zero-root graph with self-loop (all nodes unreachable).
+      final zeroRootBuilder = RetainerGraphBuilder();
+      final lone = zeroRootBuilder.addNode(
+        kind: RetainerNodeKind.member,
+        key: 'lone',
+        totalBytes: 100,
+        unhitBytes: 50,
+      );
+      zeroRootBuilder.addEdge(
+        from: lone,
+        to: lone,
+        kind: RetainerEdgeKind.directCall,
+      );
+      final zeroRootSolver = RetainerSolver(zeroRootBuilder.build());
+      expect(zeroRootSolver.computeReachable().reachableNodeCount, equals(0));
+      expect(zeroRootSolver.computeDominators().sccCount, equals(0));
+      expect(zeroRootSolver.collectReachableHitNodes(), isEmpty);
+      expect(
+        zeroRootSolver.findMinimalCutSets({lone}).alreadyUnreachable,
+        isTrue,
+      );
+
+      // Validation errors: negative/inverted weights and atomic
+      // addDispatchAndGate bounds check.
+      final vb = RetainerGraphBuilder();
+      expect(
+        () => vb.addNode(
+          kind: RetainerNodeKind.member,
+          key: 'negTotal',
+          totalBytes: -1,
+        ),
+        throwsRangeError,
+      );
+      expect(
+        () => vb.addNode(
+          kind: RetainerNodeKind.member,
+          key: 'negUnhit',
+          totalBytes: 10,
+          unhitBytes: -1,
+        ),
+        throwsRangeError,
+      );
+      expect(
+        () => vb.addNode(
+          kind: RetainerNodeKind.member,
+          key: 'inverted',
+          totalBytes: 10,
+          unhitBytes: 20,
+        ),
+        throwsArgumentError,
+      );
+      final r = vb.addNode(kind: RetainerNodeKind.root, key: 'root');
+      final m = vb.addNode(
+        kind: RetainerNodeKind.member,
+        key: 'm',
+        totalBytes: 1 << 31,
+        unhitBytes: 1 << 31,
+      );
+      final beforeNodes = vb.nodeCount;
+      final beforeEdges = vb.edgeCount;
+      expect(
+        () => vb.addDispatchAndGate(
+          classAllocId: r,
+          selectorId: 99,
+          targetMemberId: m,
+        ),
+        throwsRangeError,
+      );
+      expect(vb.nodeCount, equals(beforeNodes));
+      expect(vb.edgeCount, equals(beforeEdges));
+
+      // Self-loop on reachable node + 64-bit byte total + unmodifiable views.
+      vb.addEdge(from: r, to: m, kind: RetainerEdgeKind.directCall);
+      vb.addEdge(from: m, to: m, kind: RetainerEdgeKind.directCall);
+      final bigGraph = vb.build();
+      expect(
+        () => bigGraph.withNodeWeights({m: (totalBytes: 5, unhitBytes: 10)}),
+        throwsArgumentError,
+      );
+      expect(
+        () => bigGraph.withNodeWeights({99: (totalBytes: 5, unhitBytes: 5)}),
+        throwsRangeError,
+      );
+
+      final bigSolver = RetainerSolver(bigGraph);
+      final bigReach = bigSolver.computeReachable();
+      final bigDom = bigSolver.computeDominators();
+      expect(bigDom.nonTrivialSccCount, equals(1));
+      expect(bigDom.dominatedTotalBytes[m], equals(1 << 31));
+      expect(bigDom.dominatedUnhitBytes[m], equals(1 << 31));
+
+      // Public typed-data views must reject mutation.
+      expect(() => bigGraph.outOffsets[0] = 99, throwsUnsupportedError);
+      expect(() => bigGraph.outEdgeIds[0] = 99, throwsUnsupportedError);
+      expect(() => bigGraph.inOffsets[0] = 99, throwsUnsupportedError);
+      expect(() => bigGraph.inEdgeIds[0] = 99, throwsUnsupportedError);
+      expect(() => bigReach.reachableMask[0] = 0, throwsUnsupportedError);
+      expect(() => bigDom.immediateDominator[0] = 99, throwsUnsupportedError);
+      expect(() => bigDom.dominatedNodeCount[0] = 99, throwsUnsupportedError);
+      expect(() => bigDom.dominatedTotalBytes[0] = 99, throwsUnsupportedError);
+      expect(() => bigDom.dominatedUnhitBytes[0] = 99, throwsUnsupportedError);
+      expect(() => bigDom.sccOfNode[0] = 99, throwsUnsupportedError);
+
+      // findMinimalCutSets validates non-negative limits and returns cleanly
+      // on zero limits.
+      expect(
+        () => bigSolver.findMinimalCutSets({m}, maxK: -1),
+        throwsRangeError,
+      );
+      expect(
+        () => bigSolver.findMinimalCutSets({m}, maxResults: -1),
+        throwsRangeError,
+      );
+      expect(
+        () => bigSolver.findMinimalCutSets({m}, maxSearchNodes: -1),
+        throwsRangeError,
+      );
+      final zeroBudget = bigSolver.findMinimalCutSets(
+        {m},
+        policy: CutPolicy.allCuttable,
+        maxSearchNodes: 0,
+      );
+      expect(zeroBudget.cutSets, isEmpty);
+      expect(zeroBudget.truncated, isTrue);
+      final zeroK = bigSolver.findMinimalCutSets(
+        {m},
+        policy: CutPolicy.allCuttable,
+        maxK: 0,
+      );
+      expect(zeroK.cutSets, isEmpty);
+      expect(zeroK.truncated, isFalse);
+    });
   });
 }
 
@@ -694,6 +852,214 @@ void _registerDominatorTests() {
       );
     });
 
+    test('chain collapsing guards against parallel sibling AND-branches', () {
+      // Root -> entry -> hub -> {Alloc(C), Selector(.foo)} -> gate -> C.foo ->
+      // C.helper. Cutting entry -> hub frees all 6 nodes (10,010 B). Both
+      // hub -> Alloc(C) and hub -> Selector(.foo) individually free 10,000 B
+      // (> 50%), but they are parallel sibling AND-branches — only one extends
+      // the spine, while C.foo -> C.helper (9,500 B, strictly nested in the
+      // active spine) DOES extend it to chain length 3 under boundary policy
+      // (not 4) and 5 under allCuttable (not 7).
+      final b = RetainerGraphBuilder();
+      final root = b.addNode(kind: RetainerNodeKind.root, key: 'root');
+      final entry = b.addNode(
+        kind: RetainerNodeKind.member,
+        key: 'package:app/main.dart::main',
+        libraryUri: 'package:app/main.dart',
+        memberName: 'main',
+      );
+      final hub = b.addNode(
+        kind: RetainerNodeKind.member,
+        key: 'package:app/hub.dart::hub',
+        libraryUri: 'package:app/hub.dart',
+        memberName: 'hub',
+        totalBytes: 10,
+        unhitBytes: 10,
+      );
+      final allocC = b.addNode(
+        kind: RetainerNodeKind.classAlloc,
+        key: 'alloc::C',
+        libraryUri: 'package:lib/c.dart',
+        className: 'C',
+      );
+      final selFoo = b.addNode(
+        kind: RetainerNodeKind.selector,
+        key: 'sel::foo',
+        memberName: 'foo',
+      );
+      final cFoo = b.addNode(
+        kind: RetainerNodeKind.member,
+        key: 'package:lib/c.dart::C.foo',
+        libraryUri: 'package:lib/c.dart',
+        className: 'C',
+        memberName: 'foo',
+        totalBytes: 500,
+        unhitBytes: 500,
+      );
+      final cHelper = b.addNode(
+        kind: RetainerNodeKind.member,
+        key: 'package:lib/c.dart::C.helper',
+        libraryUri: 'package:lib/c.dart',
+        className: 'C',
+        memberName: 'helper',
+        totalBytes: 9500,
+        unhitBytes: 9500,
+      );
+
+      b.addEdge(from: root, to: entry, kind: RetainerEdgeKind.entryPoint);
+      final eHub = b.addEdge(
+        from: entry,
+        to: hub,
+        kind: RetainerEdgeKind.directCall,
+      );
+      b.addEdge(from: hub, to: allocC, kind: RetainerEdgeKind.allocation);
+      b.addEdge(from: hub, to: selFoo, kind: RetainerEdgeKind.selectorCall);
+      b.addDispatchAndGate(
+        classAllocId: allocC,
+        selectorId: selFoo,
+        targetMemberId: cFoo,
+      );
+      final eHelper = b.addEdge(
+        from: cFoo,
+        to: cHelper,
+        kind: RetainerEdgeKind.directCall,
+      );
+
+      final solver = RetainerSolver(b.build());
+      // Under default boundary policy (excluding dispatchTarget plumbing):
+      // chain is 3 (eHub -> one AND branch -> eHelper), NOT 4.
+      final collapsed = solver.rankSingleCuts();
+      expect(collapsed, hasLength(1));
+      expect(collapsed.single.edgeId, equals(eHub));
+      expect(collapsed.single.freedUnhitBytes, equals(10010));
+      expect(collapsed.single.collapsedChainCount, equals(3));
+      expect(collapsed.single.chainSinkEdgeId, equals(eHelper));
+      expect(collapsed.single.chainSinkLabel, equals('lib:C.helper'));
+
+      // Under allCuttable (including entryPoint + dispatchTarget plumbing):
+      // root->entry -> eHub -> Alloc -> gate -> C.foo -> C.helper = 6
+      // (blocking both parallel sibling Selector edges, so NOT 8).
+      final allCollapsed = solver.rankSingleCuts(policy: CutPolicy.allCuttable);
+      expect(allCollapsed, hasLength(1));
+      expect(allCollapsed.single.collapsedChainCount, equals(6));
+      expect(allCollapsed.single.chainSinkEdgeId, equals(eHelper));
+    });
+
+    test('collectReachableHitNodes and computeHotNodes preserve AND-gate '
+        'inputs without poisoning cold sibling alloc_cone branches', () {
+      final b = RetainerGraphBuilder();
+      final root = b.addNode(kind: RetainerNodeKind.root, key: 'root');
+      final main = b.addNode(
+        kind: RetainerNodeKind.member,
+        key: 'app::main',
+        totalBytes: 100,
+        unhitBytes: 0,
+      );
+      final allocHot = b.addNode(
+        kind: RetainerNodeKind.classAlloc,
+        key: 'alloc::HotSub',
+        className: 'HotSub',
+      );
+      final allocCold = b.addNode(
+        kind: RetainerNodeKind.classAlloc,
+        key: 'alloc::ColdSub',
+        className: 'ColdSub',
+      );
+      // Shared multi-input OR-node (like alloc_cone::Base.describe).
+      final allocCone = b.addNode(
+        kind: RetainerNodeKind.classAlloc,
+        key: 'alloc_cone::Base.describe',
+      );
+      final selDescribe = b.addNode(
+        kind: RetainerNodeKind.selector,
+        key: 'sel::describe',
+        memberName: 'describe',
+      );
+      final baseDescribe = b.addNode(
+        kind: RetainerNodeKind.member,
+        key: 'Base.describe',
+        totalBytes: 300,
+        unhitBytes: 0,
+      );
+      final selHotOnly = b.addNode(
+        kind: RetainerNodeKind.selector,
+        key: 'sel::hotOnly',
+        memberName: 'hotOnly',
+      );
+      final hotMethod = b.addNode(
+        kind: RetainerNodeKind.member,
+        key: 'HotSub.hotOnly',
+        totalBytes: 200,
+        unhitBytes: 0,
+      );
+      final deadHit = b.addNode(
+        kind: RetainerNodeKind.member,
+        key: 'dead::hit',
+        totalBytes: 50,
+        unhitBytes: 0,
+      );
+
+      b.addEdge(from: root, to: main, kind: RetainerEdgeKind.entryPoint);
+      b.addEdge(from: main, to: allocHot, kind: RetainerEdgeKind.allocation);
+      b.addEdge(from: main, to: allocCold, kind: RetainerEdgeKind.allocation);
+      b.addEdge(
+        from: main,
+        to: selDescribe,
+        kind: RetainerEdgeKind.selectorCall,
+      );
+      b.addEdge(
+        from: main,
+        to: selHotOnly,
+        kind: RetainerEdgeKind.selectorCall,
+      );
+      b.addEdge(
+        from: allocHot,
+        to: allocCone,
+        kind: RetainerEdgeKind.dispatchTarget,
+      );
+      b.addEdge(
+        from: allocCold,
+        to: allocCone,
+        kind: RetainerEdgeKind.dispatchTarget,
+      );
+      final coneGate = b.addDispatchAndGate(
+        classAllocId: allocCone,
+        selectorId: selDescribe,
+        targetMemberId: baseDescribe,
+      );
+      final hotGate = b.addDispatchAndGate(
+        classAllocId: allocHot,
+        selectorId: selHotOnly,
+        targetMemberId: hotMethod,
+      );
+
+      final solver = RetainerSolver(b.build());
+      expect(
+        solver.collectReachableHitNodes(),
+        unorderedEquals([main, baseDescribe, hotMethod]),
+      );
+      expect(solver.collectReachableHitNodes(), isNot(contains(deadHit)));
+
+      final hotNodes = solver.computeHotNodes();
+      expect(
+        hotNodes,
+        containsAll([
+          root,
+          main,
+          baseDescribe,
+          coneGate,
+          allocCone,
+          selDescribe,
+          hotMethod,
+          hotGate,
+          allocHot,
+          selHotOnly,
+        ]),
+      );
+      // Multi-input alloc_cone OR-node must NOT poison cold sibling Alloc!
+      expect(hotNodes, isNot(contains(allocCold)));
+    });
+
     test('handles cyclic AND-gate rescue trap identically to simulateCut', () {
       // Counterexample graph:
       // Root -> v -> y -> gate(AND of a & y) -> y, and Root -> a -> gate.
@@ -858,24 +1224,9 @@ void _registerAndOrDispatchTests() {
       );
 
       b.addEdge(from: root, to: main, kind: RetainerEdgeKind.entryPoint);
-      final eMainA1 = b.addEdge(
-        from: main,
-        to: a1,
-        kind: RetainerEdgeKind.entryPoint,
-      );
-      final eMainA2 = b.addEdge(
-        from: main,
-        to: a2,
-        kind: RetainerEdgeKind.entryPoint,
-      );
-      final eMainS1 = b.addEdge(
-        from: main,
-        to: s1,
-        kind: RetainerEdgeKind.entryPoint,
-      );
-      expect(eMainA1, isNonNegative);
-      expect(eMainA2, isNonNegative);
-      expect(eMainS1, isNonNegative);
+      b.addEdge(from: main, to: a1, kind: RetainerEdgeKind.entryPoint);
+      b.addEdge(from: main, to: a2, kind: RetainerEdgeKind.entryPoint);
+      b.addEdge(from: main, to: s1, kind: RetainerEdgeKind.entryPoint);
 
       final eAlloc1 = b.addEdge(
         from: a1,
@@ -1869,9 +2220,10 @@ void _testSolverEdgeCases() {
 }
 
 void _registerPerformanceTests() {
-  group('Performance on 50,000-edge cyclic graph', () {
-    test('reachability, dominators, single-cuts, and k <= 3 search finish '
-        'sub-second on dense giant-SCC and modular multi-SCC 50k graphs', () {
+  group('Scale & algorithmic bounds on 50,000-edge cyclic graph', () {
+    test('reachability, dominators, single-cuts, and k <= 3 search stay '
+        'exact and tightly bounded on dense giant-SCC and modular multi-SCC '
+        '50k graphs', () {
       for (final modular in [false, true]) {
         final (graph, targets, expectedCut) = _buildLargeSyntheticGraph(
           nodeCount: 15000,
@@ -1882,45 +2234,36 @@ void _registerPerformanceTests() {
 
         final solver = RetainerSolver(graph);
 
-        final swReach = Stopwatch()..start();
         final reach = solver.computeReachable();
-        swReach.stop();
         expect(reach.reachableNodeCount, greaterThan(10000));
-        expect(swReach.elapsedMilliseconds, lessThan(1000));
 
-        final swDom = Stopwatch()..start();
         final dom = solver.computeDominators();
-        swDom.stop();
         if (modular) {
           expect(dom.nonTrivialSccCount, greaterThanOrEqualTo(150));
         } else {
           expect(dom.nonTrivialSccCount, greaterThanOrEqualTo(1));
         }
-        expect(swDom.elapsedMilliseconds, lessThan(1000));
 
-        final swSingle = Stopwatch()..start();
         final singleCuts = solver.rankSingleCuts(limit: 20);
-        swSingle.stop();
         expect(singleCuts, isNotEmpty);
-        expect(swSingle.elapsedMilliseconds, lessThan(2000));
         for (final top in singleCuts.take(5)) {
           final cf = solver.simulateCut({top.edgeId});
           expect(top.freedUnhitBytes, equals(cf.freedUnhitBytes));
         }
 
-        final swCut = Stopwatch()..start();
         final cutResult = solver.findMinimalCutSets(
           targets,
           policy: CutPolicy.crossPackage,
           maxK: 3,
         );
-        swCut.stop();
+        expect(cutResult.truncated, isFalse);
+        expect(cutResult.searchNodesVisited, lessThan(500));
+        expect(cutResult.coneNodeCount, lessThan(graph.nodeCount));
         expect(cutResult.cutSets, isNotEmpty);
         expect(
           cutResult.cutSets.first.cutEdgeIds,
           unorderedEquals(expectedCut),
         );
-        expect(swCut.elapsedMilliseconds, lessThan(1000));
       }
     });
   });

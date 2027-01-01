@@ -70,10 +70,10 @@ final class DominatorResult {
   final Int32List dominatedNodeCount;
 
   /// Sum of [RetainerNode.totalBytes] across each node's dominator subtree.
-  final Int32List dominatedTotalBytes;
+  final Int64List dominatedTotalBytes;
 
   /// Sum of [RetainerNode.unhitBytes] across each node's dominator subtree.
-  final Int32List dominatedUnhitBytes;
+  final Int64List dominatedUnhitBytes;
 
   /// Zero-based Tarjan SCC ID per reachable node, or `-1` if unreachable.
   final Int32List sccOfNode;
@@ -462,8 +462,8 @@ final class RetainerSolver {
   final Int32List _inDegree;
   final Int32List _edgeFrom;
   final Int32List _edgeTo;
-  final Int32List _nodeTotalBytes;
-  final Int32List _nodeUnhitBytes;
+  final Int64List _nodeTotalBytes;
+  final Int64List _nodeUnhitBytes;
 
   _BaselineTrace? _baselineCache;
   DominatorResult? _dominatorCache;
@@ -477,8 +477,8 @@ final class RetainerSolver {
       _inDegree = Int32List(graph.nodeCount),
       _edgeFrom = Int32List(graph.edgeCount),
       _edgeTo = Int32List(graph.edgeCount),
-      _nodeTotalBytes = Int32List(graph.nodeCount),
-      _nodeUnhitBytes = Int32List(graph.nodeCount) {
+      _nodeTotalBytes = Int64List(graph.nodeCount),
+      _nodeUnhitBytes = Int64List(graph.nodeCount) {
     for (var i = 0; i < _n; i++) {
       final node = graph.nodes[i];
       if (node.isAndGate) _isAndGate[i] = 1;
@@ -513,16 +513,53 @@ final class RetainerSolver {
     final result = DominatorResult._(
       dom.domTin,
       dom.domTout,
-      immediateDominator: dom.immediateDominator,
-      dominatedNodeCount: dom.dominatedNodeCount,
-      dominatedTotalBytes: dom.dominatedTotalBytes,
-      dominatedUnhitBytes: dom.dominatedUnhitBytes,
-      sccOfNode: scc.sccOfNode,
+      immediateDominator: dom.immediateDominator.asUnmodifiableView(),
+      dominatedNodeCount: dom.dominatedNodeCount.asUnmodifiableView(),
+      dominatedTotalBytes: dom.dominatedTotalBytes.asUnmodifiableView(),
+      dominatedUnhitBytes: dom.dominatedUnhitBytes.asUnmodifiableView(),
+      sccOfNode: scc.sccOfNode.asUnmodifiableView(),
       sccCount: scc.sccCount,
       nonTrivialSccCount: scc.nonTrivialSccCount,
     );
     _dominatorCache = result;
     return result;
+  }
+
+  /// Returns all baseline-reachable node IDs with runtime-hit bytes
+  /// (`totalBytes > unhitBytes`).
+  Set<int> collectReachableHitNodes() {
+    final reachable = _baseline().reachableMask;
+    return {
+      for (var i = 0; i < _n; i++)
+        if (reachable[i] != 0 && _nodeTotalBytes[i] > _nodeUnhitBytes[i]) i,
+    };
+  }
+
+  /// Computes baseline-reachable nodes that are runtime-hit, dominate a
+  /// runtime-hit node, or are unambiguous required `dispatchTarget` inputs of
+  /// a hot node.
+  ///
+  /// Backwards propagation traverses all `dispatchTarget` inputs of
+  /// [RetainerNodeKind.andGate] nodes and single-predecessor `dispatchTarget`
+  /// OR-nodes, avoiding multi-input `alloc_cone` OR-nodes so hot subclasses
+  /// cannot poison cold sibling allocations.
+  Set<int> computeHotNodes() {
+    final reachable = _baseline().reachableMask;
+    final dom = computeDominators();
+    final hot = <int>{};
+    final queue = <int>[];
+    for (var i = 0; i < _n; i++) {
+      if (reachable[i] == 0) continue;
+      final directlyHit = _nodeTotalBytes[i] > _nodeUnhitBytes[i];
+      final dominatesHit =
+          dom.dominatedTotalBytes[i] > dom.dominatedUnhitBytes[i];
+      if (directlyHit || dominatesHit) {
+        hot.add(i);
+        queue.add(i);
+      }
+    }
+    _propagateHotDispatchInputs(reachable, hot, queue);
+    return hot;
   }
 
   /// Ranks single-edge cuts (`k = 1`) eligible under [policy] by exact
@@ -622,7 +659,10 @@ final class RetainerSolver {
     int maxSearchNodes = 50000,
     Duration? maxSearchTime = const Duration(seconds: 15),
   }) {
+    RangeError.checkNotNegative(maxK, 'maxK');
     RangeError.checkNotNegative(extraDepth, 'extraDepth');
+    RangeError.checkNotNegative(maxResults, 'maxResults');
+    RangeError.checkNotNegative(maxSearchNodes, 'maxSearchNodes');
     if (maxSearchTime != null && maxSearchTime.isNegative) {
       throw ArgumentError.value(
         maxSearchTime,
@@ -681,10 +721,11 @@ final class RetainerSolver {
         coneEdgeCount: cone.edgeCount,
       );
     }
-    if (maxK <= 0 || maxResults <= 0) {
+    if (maxK == 0 || maxResults == 0 || maxSearchNodes == 0) {
       return CutSearchResult(
         targetNodeIds: activeTargets,
         cutSets: const [],
+        truncated: maxSearchNodes == 0 && maxK > 0 && maxResults > 0,
         coneNodeCount: cone.nodeCount,
         coneEdgeCount: cone.edgeCount,
       );
@@ -768,14 +809,11 @@ final class RetainerSolver {
     }
 
     final trace = _BaselineTrace(
+      this,
       reachableMask: reachable,
       firingOrder: firingOrder,
       orPredEdge: orPredEdge,
       reachableCount: tail,
-      justificationAdjacency: _buildJustificationOutAdjacency(
-        reachable,
-        orPredEdge,
-      ),
     );
     _baselineCache = trace;
     return trace;
@@ -845,11 +883,72 @@ final class RetainerSolver {
       }
     }
     return ReachabilityResult(
-      reachableMask: mask,
+      reachableMask: mask.asUnmodifiableView(),
       reachableNodeCount: count,
       reachableTotalBytes: total,
       reachableUnhitBytes: unhit,
     );
+  }
+
+  void _propagateHotDispatchInputs(
+    Uint8List reachable,
+    Set<int> hot,
+    List<int> queue,
+  ) {
+    final inOffsets = graph.inOffsets;
+    final inEdgeIds = graph.inEdgeIds;
+    var head = 0;
+    while (head < queue.length) {
+      final v = queue[head++];
+      if (_isAndGate[v] != 0) {
+        _enqueueHotAndInputs(v, inOffsets, inEdgeIds, hot, queue);
+        continue;
+      }
+      final solePred = _singleReachableDispatchPred(
+        v,
+        reachable,
+        inOffsets,
+        inEdgeIds,
+      );
+      if (solePred != null && hot.add(solePred)) queue.add(solePred);
+    }
+  }
+
+  void _enqueueHotAndInputs(
+    int gateId,
+    Int32List inOffsets,
+    Int32List inEdgeIds,
+    Set<int> hot,
+    List<int> queue,
+  ) {
+    final start = inOffsets[gateId];
+    final end = inOffsets[gateId + 1];
+    for (var i = start; i < end; i++) {
+      final edge = graph.edges[inEdgeIds[i]];
+      if (edge.kind == RetainerEdgeKind.dispatchTarget && hot.add(edge.from)) {
+        queue.add(edge.from);
+      }
+    }
+  }
+
+  int? _singleReachableDispatchPred(
+    int nodeId,
+    Uint8List reachable,
+    Int32List inOffsets,
+    Int32List inEdgeIds,
+  ) {
+    int? onlyPred;
+    var count = 0;
+    final start = inOffsets[nodeId];
+    final end = inOffsets[nodeId + 1];
+    for (var i = start; i < end; i++) {
+      final edge = graph.edges[inEdgeIds[i]];
+      if (reachable[edge.from] == 0) continue;
+      if (++count > 1) return null;
+      if (edge.kind != RetainerEdgeKind.dispatchTarget) return null;
+      onlyPred = edge.from;
+    }
+    return onlyPred;
   }
 
   Uint8List _buildEdgeMask(Set<int> edgeIds) {
@@ -950,7 +1049,7 @@ final class RetainerSolver {
       for (var i = 0; i < tail; i++)
         if (_isAndGate[queue[i]] != 0) queue[i],
     ]);
-    final adj = _buildSubgraphOutAdjacency(inCone);
+    final adj = _buildConeOutAdjacency(queue, tail, inCone);
     return _PreservedChecker(
       solver: this,
       inConeMask: inCone,
@@ -964,26 +1063,61 @@ final class RetainerSolver {
     );
   }
 
-  _CsrEdges _buildSubgraphOutAdjacency(Uint8List inCone) {
+  _CsrEdges _buildConeOutAdjacency(
+    Int32List coneNodes,
+    int coneNodeCount,
+    Uint8List inCone, {
+    Uint8List? stopAtMask,
+  }) {
     final counts = Int32List(_n);
-    var total = 0;
-    for (var e = 0; e < _m; e++) {
-      final u = _edgeFrom[e];
-      if (inCone[u] != 0 && inCone[_edgeTo[e]] != 0) {
-        counts[u]++;
-        total++;
-      }
-    }
-    final offsets = _prefixSumCounts(counts);
+    final total = _countConeOutDegrees(
+      coneNodes,
+      coneNodeCount,
+      inCone,
+      stopAtMask,
+      counts,
+    );
+    final offsets = computePrefixSums(counts);
     final edgeIds = Int32List(total);
     final cursor = Int32List.fromList(offsets);
-    for (var e = 0; e < _m; e++) {
-      final u = _edgeFrom[e];
-      if (inCone[u] != 0 && inCone[_edgeTo[e]] != 0) {
-        edgeIds[cursor[u]++] = e;
+    final outOffsets = graph.outOffsets;
+    final outEdgeIds = graph.outEdgeIds;
+    for (var i = 0; i < coneNodeCount; i++) {
+      final u = coneNodes[i];
+      if (stopAtMask != null && stopAtMask[u] != 0) continue;
+      final start = outOffsets[u];
+      final end = outOffsets[u + 1];
+      for (var j = start; j < end; j++) {
+        final e = outEdgeIds[j];
+        if (inCone[_edgeTo[e]] != 0) edgeIds[cursor[u]++] = e;
       }
     }
     return _CsrEdges(offsets, edgeIds);
+  }
+
+  int _countConeOutDegrees(
+    Int32List coneNodes,
+    int coneNodeCount,
+    Uint8List inCone,
+    Uint8List? stopAtMask,
+    Int32List counts,
+  ) {
+    final outOffsets = graph.outOffsets;
+    final outEdgeIds = graph.outEdgeIds;
+    var total = 0;
+    for (var i = 0; i < coneNodeCount; i++) {
+      final u = coneNodes[i];
+      if (stopAtMask != null && stopAtMask[u] != 0) continue;
+      final start = outOffsets[u];
+      final end = outOffsets[u + 1];
+      for (var j = start; j < end; j++) {
+        if (inCone[_edgeTo[outEdgeIds[j]]] != 0) {
+          counts[u]++;
+          total++;
+        }
+      }
+    }
+    return total;
   }
 
   void _pruneSingleEdgePreservedBreakers(
@@ -1019,7 +1153,7 @@ final class RetainerSolver {
       counts[_edgeFrom[e]]++;
       total++;
     });
-    final offsets = _prefixSumCounts(counts);
+    final offsets = computePrefixSums(counts);
     final edgeIds = Int32List(total);
     final cursor = Int32List.fromList(offsets);
     _forEachJustificationEdge(reachable, orPredEdge, (e) {
@@ -1203,12 +1337,24 @@ final class RetainerSolver {
     int limit,
   ) {
     final ownerOfNode = Int32List(_n)..fillRange(0, _n, -1);
+    final spineEpochOfNode = Int32List(_n);
     final groups = <_ChainGroup>[];
+    var nextEpoch = 0;
 
     for (final cand in sortedImpacts) {
-      final owner = ownerOfNode[_edgeTo[cand.edgeId]];
+      final dest = _edgeTo[cand.edgeId];
+      final owner = ownerOfNode[dest];
       if (owner != -1) {
-        groups[owner].absorb(cand);
+        nextEpoch = _tryExtendChainSpine(
+          groups[owner],
+          owner,
+          cand,
+          dest,
+          ownerOfNode,
+          spineEpochOfNode,
+          verifier,
+          nextEpoch,
+        );
         continue;
       }
       if (groups.length >= limit) {
@@ -1216,13 +1362,39 @@ final class RetainerSolver {
         continue;
       }
       final headIdx = groups.length;
-      groups.add(_ChainGroup(cand));
+      final epoch = ++nextEpoch;
+      groups.add(_ChainGroup(cand, epoch));
       verifier.forEachDeadNode(cand.edgeId, (nodeId) {
-        if (ownerOfNode[nodeId] == -1) ownerOfNode[nodeId] = headIdx;
+        if (ownerOfNode[nodeId] == -1) {
+          ownerOfNode[nodeId] = headIdx;
+          spineEpochOfNode[nodeId] = epoch;
+        }
       });
     }
 
     return [for (final group in groups) group.toImpact(graph)];
+  }
+
+  int _tryExtendChainSpine(
+    _ChainGroup group,
+    int owner,
+    SingleCutImpact cand,
+    int dest,
+    Int32List ownerOfNode,
+    Int32List spineEpochOfNode,
+    _IncrementalCutVerifier verifier,
+    int nextEpoch,
+  ) {
+    if (spineEpochOfNode[dest] != group.currentSpineEpoch ||
+        !group.canAdvanceSpine(cand)) {
+      return nextEpoch;
+    }
+    final epoch = ++nextEpoch;
+    group.advanceSpine(cand, epoch);
+    verifier.forEachDeadNode(cand.edgeId, (nodeId) {
+      if (ownerOfNode[nodeId] == owner) spineEpochOfNode[nodeId] = epoch;
+    });
+    return epoch;
   }
 
   bool _canExtendAnyGroup(List<_ChainGroup> groups, SingleCutImpact cand) {
@@ -1307,7 +1479,12 @@ final class RetainerSolver {
       for (final r in graph.rootIds)
         if (inCone[r] != 0) r,
     ];
-    final coneOut = _buildConeOutAdjacency(inCone, targetMask);
+    final coneOut = _buildConeOutAdjacency(
+      coneNodes,
+      tail,
+      inCone,
+      stopAtMask: targetMask,
+    );
     return _BackwardCone(
       inConeMask: inCone,
       targetMask: targetMask,
@@ -1316,30 +1493,6 @@ final class RetainerSolver {
       outOffsets: coneOut.offsets,
       outEdgeIds: coneOut.edgeIds,
     );
-  }
-
-  _CsrEdges _buildConeOutAdjacency(Uint8List inCone, Uint8List targetMask) {
-    final counts = Int32List(_n);
-    var total = 0;
-    for (var e = 0; e < _m; e++) {
-      final u = _edgeFrom[e];
-      final v = _edgeTo[e];
-      if (inCone[u] != 0 && targetMask[u] == 0 && inCone[v] != 0) {
-        counts[u]++;
-        total++;
-      }
-    }
-    final offsets = _prefixSumCounts(counts);
-    final edgeIds = Int32List(total);
-    final cursor = Int32List.fromList(offsets);
-    for (var e = 0; e < _m; e++) {
-      final u = _edgeFrom[e];
-      final v = _edgeTo[e];
-      if (inCone[u] != 0 && targetMask[u] == 0 && inCone[v] != 0) {
-        edgeIds[cursor[u]++] = e;
-      }
-    }
-    return _CsrEdges(offsets, edgeIds);
   }
 
   List<RetentionWitness> _collectDiverseWitnesses(
@@ -1431,19 +1584,23 @@ final class _CsrEdges {
 }
 
 final class _BaselineTrace {
+  final RetainerSolver _solver;
   final Uint8List reachableMask;
   final Int32List firingOrder;
   final Int32List orPredEdge;
   final int reachableCount;
-  final _CsrEdges justificationAdjacency;
+  _CsrEdges? _justificationAdjacency;
 
-  const _BaselineTrace({
+  _BaselineTrace(
+    this._solver, {
     required this.reachableMask,
     required this.firingOrder,
     required this.orPredEdge,
     required this.reachableCount,
-    required this.justificationAdjacency,
   });
+
+  _CsrEdges get justificationAdjacency => _justificationAdjacency ??= _solver
+      ._buildJustificationOutAdjacency(reachableMask, orPredEdge);
 }
 
 final class _BackwardCone {
@@ -1482,8 +1639,8 @@ final class _RawWitness {
 final class _DomComputation {
   final Int32List immediateDominator;
   final Int32List dominatedNodeCount;
-  final Int32List dominatedTotalBytes;
-  final Int32List dominatedUnhitBytes;
+  final Int64List dominatedTotalBytes;
+  final Int64List dominatedUnhitBytes;
   final Int32List domTin;
   final Int32List domTout;
 
@@ -1699,8 +1856,8 @@ final class _LengauerTarjan {
   _DomComputation _buildDomSummary() {
     final publicIdom = Int32List(_n)..fillRange(0, _n, -1);
     final domCount = Int32List(_n);
-    final domTotal = Int32List(_n);
-    final domUnhit = Int32List(_n);
+    final domTotal = Int64List(_n);
+    final domUnhit = Int64List(_n);
 
     for (var i = 2; i <= _dfsCount; i++) {
       final w = _vertex[i];
@@ -2317,7 +2474,8 @@ final class _PreservedChecker {
     final inDeg = solver._inDegree;
     for (var i = 0; i < coneAndGates.length; i++) {
       final gate = coneAndGates[i];
-      _andRem[gate] = inDeg[gate];
+      final deg = inDeg[gate];
+      _andRem[gate] = deg > 0 ? deg : -1;
     }
   }
 
@@ -2346,8 +2504,10 @@ final class _ChainGroup {
   int collapsedCount = 1;
   int? sinkEdgeId;
   int sinkNodeCount;
+  int currentSpineEpoch;
 
-  _ChainGroup(this.head) : sinkNodeCount = head.freedNodeCount;
+  _ChainGroup(this.head, this.currentSpineEpoch)
+    : sinkNodeCount = head.freedNodeCount;
 
   bool isMajorityWeight(SingleCutImpact cand) {
     if (head.freedUnhitBytes > 0) {
@@ -2359,13 +2519,14 @@ final class _ChainGroup {
     return cand.freedNodeCount * 2 > head.freedNodeCount;
   }
 
-  void absorb(SingleCutImpact cand) {
-    if (!isMajorityWeight(cand)) return;
+  bool canAdvanceSpine(SingleCutImpact cand) =>
+      cand.freedNodeCount < sinkNodeCount && isMajorityWeight(cand);
+
+  void advanceSpine(SingleCutImpact cand, int epoch) {
     collapsedCount++;
-    if (cand.freedNodeCount < sinkNodeCount) {
-      sinkNodeCount = cand.freedNodeCount;
-      sinkEdgeId = cand.edgeId;
-    }
+    sinkNodeCount = cand.freedNodeCount;
+    sinkEdgeId = cand.edgeId;
+    currentSpineEpoch = epoch;
   }
 
   SingleCutImpact toImpact(RetainerGraph graph) {
@@ -2654,17 +2815,6 @@ final class _CutSetSearcher {
       packageBreakdown: cf.packageBreakdown,
     );
   }
-}
-
-Int32List _prefixSumCounts(Int32List counts) {
-  final offsets = Int32List(counts.length + 1);
-  var sum = 0;
-  for (var i = 0; i < counts.length; i++) {
-    offsets[i] = sum;
-    sum += counts[i];
-  }
-  offsets[counts.length] = sum;
-  return offsets;
 }
 
 void _accumulatePackage(
