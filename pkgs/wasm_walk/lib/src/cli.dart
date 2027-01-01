@@ -33,6 +33,7 @@ import 'package:io/io.dart';
 
 import 'instrumentor.dart';
 import 'manifest.dart';
+import 'retainers_command.dart';
 import 'treemap_exporter.dart';
 import 'walk_server.dart';
 
@@ -82,6 +83,7 @@ final class _WasmWalkCommandRunner extends CommandRunner<int> {
        ) {
     addCommand(_InstrumentCommand(outSink));
     addCommand(_ReportCommand(outSink));
+    addCommand(RetainersCommand(outSink));
     addCommand(_ServeCommand(outSink, serveStopSignal));
   }
 

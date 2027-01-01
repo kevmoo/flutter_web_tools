@@ -37,6 +37,12 @@ export 'src/instrumentor.dart'
         instrumentWasmBytes,
         instrumentWasmFile,
         wasmPageBytes;
+export 'src/kernel_retainer_parser.dart'
+    show
+        KernelParseResult,
+        KernelParseStats,
+        parseKernelRetainerDump,
+        parseKernelRetainerFile;
 export 'src/manifest.dart'
     show
         CoverageReport,
@@ -44,6 +50,33 @@ export 'src/manifest.dart'
         ProbeKind,
         ProbeManifest,
         ProbeRecord;
+export 'src/retainer_graph.dart'
+    show
+        CutPolicy,
+        EdgeCutPredicate,
+        RetainerEdge,
+        RetainerEdgeKind,
+        RetainerGraph,
+        RetainerGraphBuilder,
+        RetainerNode,
+        RetainerNodeKind;
+export 'src/retainer_join.dart'
+    show
+        JoinStats,
+        RetainerJoinResult,
+        UnmatchedFunctionInfo,
+        joinProbeManifestWithRetainerGraph;
+export 'src/retainer_solver.dart'
+    show
+        CounterfactualResult,
+        CutSearchResult,
+        CutSetCandidate,
+        DominatorResult,
+        PackageImpact,
+        ReachabilityResult,
+        RetainerSolver,
+        RetentionWitness,
+        SingleCutImpact;
 export 'src/treemap_exporter.dart'
     show
         DevToolsTreemapBundle,

@@ -27,6 +27,12 @@ dispatch tables, and branches alive.
    `package:vm_snapshot_analysis` treemap JSON files (`total_wasm.json`,
    `hit_wasm.json`, `unhit_wasm.json`) directly loadable in Dart DevTools' App
    Size Analysis and Diff tabs.
+4. **Post-TFA Retainer & Minimal Cut-Set Analysis**: Run `wasm_walk retainers`
+   to parse `dart2wasm` post-TFA Kernel dumps (`--dump-kernel-after-tfa`) into
+   an AND-OR retainer graph (`Alloc(C) AND Selector(.foo) -> C.foo`) and join
+   `probe_manifest.json` coverage with transparent `JoinStats`. It ranks `k = 1`
+   single-cut blockers, searches bounded minimal cut-sets with witness chains,
+   and runs exact counterfactual `--cut` simulations.
 
 ## Install
 
@@ -56,4 +62,59 @@ dart run wasm_walk report \
   --snapshot boot.bin \
   --snapshot interaction.bin \
   --out-dir build/web_walk/treemaps
+```
+
+### Post-TFA Retainer & Cut-Set Analysis
+
+Capture a post-TFA Kernel text dump from `dart2wasm` (standalone Dart CLI):
+
+```bash
+dart compile wasm --phases=cfe,tfa \
+  --extra-compiler-option=--dump-kernel-after-tfa=after_tfa.txt \
+  -o /tmp/app_tfa.dill \
+  lib/main.dart
+```
+
+> [!NOTE]
+>
+> For Flutter Web apps, invoke
+> `$FLUTTER_ROOT/bin/cache/dart-sdk/bin/dart compile wasm --phases=cfe,tfa` with
+> the Flutter Web `dart2wasm_platform.dill` and
+> `.dart_tool/flutter_build/<hash>/main.dart` so `dart2js` does not reject
+> `--extra-compiler-option`.
+
+Then query single-cut blockers, multi-root cut-sets, and counterfactuals:
+
+```bash
+# Overview: join coverage onto the retainer graph and rank k=1 cold blockers
+# (omit --manifest for unweighted structural analysis; add --cold-only to avoid
+# cutting runtime-hit nodes; add --raw-chains to show uncollapsed linear chains)
+dart run wasm_walk retainers \
+  --kernel after_tfa.txt \
+  --manifest build/web_walk/probe_manifest.json \
+  --hits boot.bin \
+  --hits interaction.bin \
+  --cold-only
+
+# Minimal cut-sets (stops once minimum cardinality k_min finishes; raise
+# --extra-depth or --max-time to explore deeper cuts) + AND-OR witness chains
+dart run wasm_walk retainers \
+  --kernel after_tfa.txt \
+  --manifest build/web_walk/probe_manifest.json \
+  --hits boot.bin \
+  --target package:material_color_utilities \
+  --policy boundary \
+  --cold-only \
+  --max-k 5 \
+  --extra-depth 0 \
+  --max-time 15
+
+# Counterfactual what-if: remove edge ID(s) or package-qualified <pkg>:<from>-><to>
+dart run wasm_walk retainers \
+  --kernel after_tfa.txt \
+  --manifest build/web_walk/probe_manifest.json \
+  --hits boot.bin \
+  --cut "material_ui:Theme.of->CupertinoBasedMaterialThemeData" \
+  --target package:material_color_utilities \
+  --json
 ```
